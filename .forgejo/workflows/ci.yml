@@ -353,6 +353,29 @@ jobs:
         if: ${{ !cancelled() }}
         run: scripts/perf/wasm_size.sh
 
+  # The tests of scripts/forge-commit-message.mjs, the script pr-title.yml and
+  # merge-message.yml run. Neither of those runs a test, so without this job the tests would
+  # run nowhere. They stand a forge up on localhost and reach no network.
+  #
+  # On an exact node image, not the runner's default one, whose node isn't pinned: the test
+  # for an empty FORGE_URL needs a node with --use-env-proxy and skips on an older one. Exact
+  # rather than a floating `node:26-trixie`, because a runner keeps whichever copy of a
+  # floating tag it pulled last. The tag moves together with pr-title.yml's and
+  # merge-message.yml's.
+  #
+  # Nothing waits on it, and `docker` doesn't need it: it tests no code the image runs.
+  scripts:
+    runs-on: docker
+    timeout-minutes: 10
+    container:
+      image: node:26.14.0-trixie
+    steps:
+      - uses: https://code.forgejo.org/actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+      # So the log says which node this was.
+      - run: node --version
+      - name: Test the commit-message script
+        run: node --test scripts/forge-commit-message.test.mjs
+
   # Build + publish the container image to the Forgejo registry — but ONLY after the rust +
   # hydrate checks pass (a red build never ships an image), and never on a pull request.
   # Tags: latest (default branch), branch name, short SHA, and full semver on a v* tag. The

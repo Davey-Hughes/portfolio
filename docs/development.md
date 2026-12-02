@@ -16,7 +16,7 @@ PR's CI run as well, since `release-checks` builds the release bundle. You also 
 | [`cargo-leptos`](https://github.com/leptos-rs/cargo-leptos) | build/dev runner | `cargo install cargo-leptos --locked` |
 | `dart-sass` | compiles `style/main.scss` | `npm install -g sass` |
 | `binaryen` (`wasm-opt`) | shrinks the release WASM bundle | your package manager |
-| Node + Playwright | only for end-to-end tests | `cd end2end && npm install` |
+| Node + Playwright | end-to-end tests; `cargo ci` also runs one Node test file, and skips it without Node | `cd end2end && npm install` |
 | [`leptosfmt`](https://github.com/bram209/leptosfmt) | optional, formats the `view!` macros (used by `rust-analyzer.toml`) | `cargo install leptosfmt` |
 
 ---
@@ -38,7 +38,7 @@ Other useful commands (also listed in `CLAUDE.md`):
 cargo leptos build              # one-off build; good for checking it compiles
 cargo leptos build --release    # optimized production build
 cargo leptos test               # Rust unit tests, under both feature sets
-cargo ci                        # fmt + clippy + those tests, as CI runs them
+cargo ci                        # fmt + clippy + those tests + the script tests, as CI runs them
 cargo ci --release              # ...plus the release build, fixtures and bundle-size budget
 ```
 
@@ -103,15 +103,17 @@ Run them under both the server (`ssr`) and the client (`hydrate`) feature sets:
 
 ```bash
 cargo leptos test   # cargo test under ssr, plus the library tests under hydrate
-cargo ci            # fmt + clippy + the same tests: CI's rust and hydrate jobs
+cargo ci            # fmt + clippy + the same tests: CI's scripts, rust and hydrate jobs
 ```
 
 `cargo ci` is an alias (in `.cargo/config.toml`) for the small runner in
-`xtask/src/main.rs`. By default it skips CI's `release-checks` job, which needs a slow
-release build. `cargo ci --release` adds that job's release build, fixture generation and
-bundle-size budget. Like CI, it deletes `target/e2e-fixtures` before generating the
-fixtures there. Only the job's Playwright suite is left out, since it needs a server;
-see below.
+`xtask/src/main.rs`. It starts with the tests CI's `scripts` job runs, those of the
+commit-message script (see [How changes reach `main`](#how-changes-reach-main)), and leaves
+them out with a note when `node` isn't installed. By default it skips CI's `release-checks`
+job, which needs a slow release build. `cargo ci --release` adds that job's release build,
+fixture generation and bundle-size budget. Like CI, it deletes `target/e2e-fixtures`
+before generating the fixtures there. Only the job's Playwright suite is left out, since
+it needs a server; see below.
 
 The two commands don't build the tests quite the same way. `cargo leptos test` compiles
 with `--cfg erase_components`, which cargo-leptos sets on every debug build, including
@@ -173,20 +175,60 @@ passes the gate on its own. Work happens on a feature branch, which lands as one
 squashed commit.
 
 Pull requests are the only way onto `main`; there's no local landing script. Push the
-branch, open a PR, and squash-merge it in the Forgejo web UI once CI is green:
+branch, open a PR, and merge it with `forge-merge` once CI is green:
 
 ```bash
 git push -u origin my-branch
-# open a PR at forge.daveynet.xyz, squash-merge once CI is green
+# open a PR at forge.daveynet.xyz, then once CI is green:
+forge-merge --dry-run <N>   # prints the commit message the merge will write
+forge-merge --yes <N>       # merges with that message
 ```
+
+Don't use the plain merge button on the PR page. It writes the description into the commit
+unwrapped, and `merge-message` (below) then fails on `main`.
+
+### Commit messages
+
+The squashed commit's subject is the PR's title followed by ` (#N)`, and its body is the
+PR's description. They're what someone reading `git log` gets, so write them for that
+reader:
+
+- Keep the title to 65 characters (64 from #1000), counted as Unicode code points. The
+  subject has to fit in 72 columns, and ` (#N)` takes the rest. Nothing wraps or shortens
+  a subject, so a title that's too long has to be edited before the merge.
+- Write the description as ordinary Markdown, one line per paragraph. Forgejo shows every
+  newline in a description as a line break, so wrapping it by hand makes the PR page read
+  badly. `forge-merge` wraps it at 72 columns with the wrapper the forge serves at
+  `/assets/js/wrap-commit.js`.
+- Say what changes and why, and the decisions and limits worth keeping. Review notes and
+  lists of the branch's commits belong in PR comments.
+
+Two workflows check this, both by running
+[`scripts/forge-commit-message.mjs`](../scripts/forge-commit-message.mjs). It imports the
+wrapper the forge serves rather than keeping a copy, so the check and the merge can't
+disagree about where a line breaks.
+
+- [`pr-title`](../.forgejo/workflows/pr-title.yml) fails a PR whose subject would be over
+  72 columns, after a draft's `WIP:` or `[WIP]` comes off. It runs when a PR is opened,
+  edited, reopened or pushed to, so fixing the title clears it.
+- [`merge-message`](../.forgejo/workflows/merge-message.yml) runs on each push to `main`
+  and checks that every new commit is the message its PR's title and description build.
+  It runs after the merge, so it can't stop one: a red run means a merge went around the
+  wrapper. A forced push is skipped rather than judged.
+
+The script's own tests (`node --test scripts/forge-commit-message.test.mjs`) run in CI's
+`scripts` job and at the start of `cargo ci`. The two workflows and that job use the same
+exact image, `node:26.14.0-trixie`; when one moves, move all three.
+
+### CI and branch protection
 
 CI runs against the PR head on every push, so its result describes the commit you're about
 to merge. The jobs are `rust` (fmt, clippy and tests under `ssr`), `hydrate` (the same tests
-recompiled under the client feature set) and `release-checks` (the release build, the
-fixture gallery, the Playwright suite across chromium and firefox, and the bundle-size
-budget).
+recompiled under the client feature set), `release-checks` (the release build, the fixture
+gallery, the Playwright suite across chromium and firefox, and the bundle-size budget) and
+`scripts` (the commit-message script's tests).
 
-One thing a web-UI merge doesn't do is check the merged tree. The retired `scripts/land.sh`
+One thing a merge doesn't do is check the merged tree. The retired `scripts/land.sh`
 did: it ran the gate on the merged tree before making the commit, and refused to commit if
 the gate failed. That ordering is what guaranteed every commit on `main` passed the gate. A
 squash-merge builds the commit from the PR head instead, and merging is a decision a person
@@ -195,11 +237,11 @@ makes after reading CI's result, not a check the merge re-runs.
 Branch protection on `main` (enabled 2026-08-04) stands in for that ordering:
 
 - Direct pushes are off, so a PR is the only way in.
-- `ci / rust`, `ci / hydrate` and `ci / release-checks`, in their `(pull_request)` form, are
-  required status checks.
+- `ci / rust`, `ci / hydrate`, `ci / release-checks`, `ci / scripts` and `pr-title / check`,
+  in their `(pull_request)` form, are required status checks.
 - `ci / docker` isn't required, on purpose. It's skipped on pull requests, and Forgejo
   reports a skipped job as `success` on the commit-status API, so requiring it would gate on
-  nothing. The three jobs above have no `if:` condition, which is why it's safe to require
+  nothing. The required jobs have no `if:` condition, which is why it's safe to require
   them directly.
 - `block_on_outdated_branch` is on, so a PR that went green against an older `main` can't
   merge once `main` has moved.
@@ -231,5 +273,4 @@ git config merge.ff only && git config pull.ff only
 ```
 
 That's only a convenience, since `.git/config` isn't tracked and binds nobody. The real
-constraint is the remote, which allows only squash and fast-forward merges and deletes the
-branch on merge.
+constraint is the remote, which allows only squash merges and deletes the branch on merge.

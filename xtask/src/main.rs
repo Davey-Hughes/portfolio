@@ -55,6 +55,20 @@ fn main() {
     // These mirror .forgejo/workflows/ci.yml step for step. Keep them in sync: the
     // point of `cargo ci` is that passing here means CI will pass too.
 
+    // --- the `scripts` job ---
+    // First, because it takes seconds. It needs node, which nothing else here does, so
+    // without node it is skipped with a note rather than failing. CI runs it either way.
+    match Command::new("node").arg("--version").output() {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => println!(
+            "\n=> node not found; skipping the commit-message script's tests (CI's `scripts` job runs them)"
+        ),
+        _ => run(
+            "node",
+            &["--test", "scripts/forge-commit-message.test.mjs"],
+            &[],
+        ),
+    }
+
     // --- the `rust` job ---
     step(&["fmt", "--all", "--check"]);
     // `ssr` is the server build; the majority of the crate is behind it, so linting
