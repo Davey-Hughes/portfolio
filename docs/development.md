@@ -214,7 +214,8 @@ disagree about where a line breaks.
 - [`merge-message`](../.forgejo/workflows/merge-message.yml) runs on each push to `main`
   and checks that every new commit is the message its PR's title and description build.
   It runs after the merge, so it can't stop one: a red run means a merge went around the
-  wrapper. A forced push is skipped rather than judged.
+  wrapper. A forced push is skipped rather than judged; a shallow clone, where an ordinary
+  push can look forced, fails as a check that couldn't run.
 
 The script's own tests (`node --test scripts/forge-commit-message.test.mjs`) run in CI's
 `scripts` job and at the start of `cargo ci`. The two workflows and that job use the same
