@@ -18,7 +18,6 @@ name: merge-message
 # schedule and by hand, where no commit has landed on main. No `paths:` filter: the check is on the
 # message, not on the files the commit touches, so every push to main is checked whatever it changes.
 
-
 on:
   push:
     branches: [main]

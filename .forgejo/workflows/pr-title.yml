@@ -16,7 +16,6 @@ name: pr-title
 # branch protection by hand. It can be one because it reports on every pull request: there is no
 # `paths:` filter, which is what keeps advisories.yml from being one.
 
-
 on:
   pull_request:
     types: [opened, edited, reopened, synchronize]

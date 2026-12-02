@@ -355,7 +355,8 @@ jobs:
 
   # The tests of scripts/forge-commit-message.mjs, the script pr-title.yml and
   # merge-message.yml run. Neither of those runs a test, so without this job the tests would
-  # run nowhere. They stand a forge up on localhost and reach no network.
+  # run nowhere in CI; `cargo ci` runs them locally too. They stand a forge up on localhost
+  # and reach no network.
   #
   # On an exact node image, not the runner's default one, whose node isn't pinned: the test
   # for an empty FORGE_URL needs a node with --use-env-proxy and skips on an older one. Exact
