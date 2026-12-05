@@ -11,6 +11,11 @@ use serde::{Deserialize, Serialize};
 /// File name inside the content directory (see `gallery::content_dir`).
 pub const OPEN_SOURCE_FILE: &str = "opensource.toml";
 
+/// The `id` of the Projects heading, for links to `/open-source#projects`.
+pub const PROJECTS_ID: &str = "projects";
+/// The `id` of the Contributions heading.
+pub const CONTRIBUTIONS_ID: &str = "contributions";
+
 /// The whole page, parsed from [`OPEN_SOURCE_FILE`].
 ///
 /// Unknown keys are rejected rather than ignored: in a hand-edited file a typo like
@@ -96,6 +101,45 @@ impl OpenSourceContent {
         self.intro.as_deref().and_then(non_blank)
     }
 
+    /// The `id` of each card's heading, for links such as `/open-source#mesa`: the
+    /// projects', then the contributions', each in file order.
+    ///
+    /// An id is the card's name in lower case, with each run of anything but ASCII
+    /// letters and digits turned into one dash, so "Linux kernel: amdgpu" is
+    /// `linux-kernel-amdgpu`. A name with no ASCII letter or digit gets `card`. An
+    /// id already taken, by a section heading, by one of `elsewhere` (the ids of the
+    /// page's other elements, such as the stylesheet's `<link>`) or by a card further
+    /// up, gets the first free `-2`, `-3` and so on. Renaming a card changes its
+    /// link.
+    ///
+    /// ASCII only, to keep it small: the browser's bundle computes the same ids
+    /// when the page hydrates.
+    pub fn card_ids(&self, elsewhere: &[&str]) -> (Vec<String>, Vec<String>) {
+        let mut taken: Vec<String> = [PROJECTS_ID, CONTRIBUTIONS_ID]
+            .iter()
+            .chain(elsewhere)
+            .map(|id| (*id).to_string())
+            .collect();
+        let mut ids_for = |entries: &[OpenSourceEntry]| -> Vec<String> {
+            entries
+                .iter()
+                .map(|entry| {
+                    let base = name_id(&entry.name);
+                    let mut id = base.clone();
+                    let mut n = 2;
+                    while taken.contains(&id) {
+                        id = format!("{base}-{n}");
+                        n += 1;
+                    }
+                    taken.push(id.clone());
+                    id
+                })
+                .collect()
+        };
+        let projects = ids_for(&self.projects);
+        (projects, ids_for(&self.contributions))
+    }
+
     /// The content with every screenshot address under `/readme/` given its file's
     /// version (`?v=<modification time>`), the file looked up in `readme_dir`.
     ///
@@ -163,6 +207,27 @@ fn readme_versioned(address: &str, readme_dir: &std::path::Path) -> Option<Strin
         address.to_string(),
         Some(version),
     ))
+}
+
+/// A card name's id before [`OpenSourceContent::card_ids`] makes it unique.
+fn name_id(name: &str) -> String {
+    let mut id = String::new();
+    // By byte: every byte of a non-ASCII character is a separator.
+    for byte in name.bytes() {
+        if byte.is_ascii_alphanumeric() {
+            id.push(char::from(byte.to_ascii_lowercase()));
+        } else if !id.is_empty() && !id.ends_with('-') {
+            id.push('-');
+        }
+    }
+    if id.ends_with('-') {
+        id.pop();
+    }
+    if id.is_empty() {
+        "card".to_string()
+    } else {
+        id
+    }
 }
 
 impl OpenSourceEntry {
@@ -295,6 +360,86 @@ mod tests {
             image_alt: image_alt.map(str::to_string),
             ..entry(None)
         }
+    }
+
+    fn named(names: &[&str]) -> Vec<OpenSourceEntry> {
+        names
+            .iter()
+            .map(|name| OpenSourceEntry {
+                name: (*name).to_string(),
+                ..entry(None)
+            })
+            .collect()
+    }
+
+    fn ids_of(projects: &[&str], contributions: &[&str]) -> (Vec<String>, Vec<String>) {
+        OpenSourceContent {
+            intro: None,
+            projects: named(projects),
+            contributions: named(contributions),
+        }
+        .card_ids(&[])
+    }
+
+    #[test]
+    fn card_ids_are_names_in_lower_case_with_dashes() {
+        let (projects, _) = ids_of(
+            &[
+                "Mesa",
+                "Linux kernel: amdgpu",
+                "  Qt: Quick Controls  ",
+                "FinalBurn Neo",
+                "C++",
+                "tmux-powerkit",
+                "melonDS 2",
+            ],
+            &[],
+        );
+        assert_eq!(
+            projects,
+            [
+                "mesa",
+                "linux-kernel-amdgpu",
+                "qt-quick-controls",
+                "finalburn-neo",
+                "c",
+                "tmux-powerkit",
+                "melonds-2",
+            ]
+        );
+    }
+
+    #[test]
+    fn card_ids_are_unique_on_the_page() {
+        // The section headings keep their ids whatever the cards are called, and a
+        // name that is taken gets the first free number.
+        let (projects, contributions) = ids_of(
+            &["Mesa", "Projects"],
+            &["mesa", "Contributions", "Mesa 2", "Mesa"],
+        );
+        assert_eq!(projects, ["mesa", "projects-2"]);
+        assert_eq!(
+            contributions,
+            ["mesa-2", "contributions-2", "mesa-2-2", "mesa-3"]
+        );
+    }
+
+    #[test]
+    fn a_card_named_like_an_id_elsewhere_on_the_page_gets_a_number() {
+        let content = OpenSourceContent {
+            intro: None,
+            projects: named(&["Leptos", "Footer"]),
+            contributions: named(&["Leptos"]),
+        };
+        let (projects, contributions) = content.card_ids(&["leptos", "footer"]);
+        assert_eq!(projects, ["leptos-2", "footer-2"]);
+        assert_eq!(contributions, ["leptos-3"]);
+    }
+
+    #[test]
+    fn a_name_without_ascii_letters_or_digits_gets_a_stand_in_id() {
+        let (projects, _) = ids_of(&["日本", "!!!", "Café"], &[]);
+        assert_eq!(projects, ["card", "card-2", "caf"]);
     }
 
     #[test]

@@ -1,5 +1,5 @@
 use crate::config::SiteConfig;
-use crate::open_source::OpenSourceEntry;
+use crate::open_source::{CONTRIBUTIONS_ID, OpenSourceEntry, PROJECTS_ID};
 use crate::server::{
     get_about_content, get_all_gallery_photos, get_galleries, get_gallery_data_by_name,
     get_home_gallery_config, get_home_gallery_data, get_open_source, get_site_config,
@@ -16,6 +16,13 @@ use leptos_router::{
     hooks::{use_location, use_params},
     params::Params,
 };
+
+/// The `id` of the stylesheet's `<link>` in every page's `<head>`, which no heading
+/// on `/open-source` may have too: `OpenSourcePage` hands it to
+/// [`OpenSourceContent::card_ids`].
+///
+/// [`OpenSourceContent::card_ids`]: crate::open_source::OpenSourceContent::card_ids
+pub const STYLESHEET_ID: &str = "leptos";
 
 #[must_use]
 pub fn shell(options: LeptosOptions) -> impl IntoView {
@@ -36,7 +43,7 @@ pub fn shell(options: LeptosOptions) -> impl IntoView {
                 // Emits <link rel="stylesheet"> with the content-hashed CSS name
                 // (reads hash.txt via LeptosOptions). Must live in the server shell
                 // since LeptosOptions isn't available in the App body.
-                <HashedStylesheet options=options.clone() id="leptos" />
+                <HashedStylesheet options=options.clone() id=STYLESHEET_ID />
                 <AutoReload options=options.clone() />
                 <HydrationScripts options />
                 <MetaTags />
@@ -2201,7 +2208,7 @@ fn srcset_url(url: &str) -> String {
 /// other sites, whose visit counts read the referrer to see clicks from this page.
 /// Across sites, browsers send only this site's origin.
 #[component]
-fn OssCard(entry: OpenSourceEntry) -> impl IntoView {
+fn OssCard(entry: OpenSourceEntry, id: String) -> impl IntoView {
     let name = match entry.link() {
         Some(url) => view! {
             <a href=url.to_string() target="_blank" rel="noopener">
@@ -2258,9 +2265,11 @@ fn OssCard(entry: OpenSourceEntry) -> impl IntoView {
         }
     });
 
+    let link_label = format!("Copy link to the {} card", entry.name.trim());
     let head = view! {
         <div class="oss-card-head">
-            <h3>{name}</h3>
+            <HeadingLink id=id.clone() label=link_label />
+            <h3 id=id>{name}</h3>
             {website}
         </div>
     };
@@ -2336,18 +2345,121 @@ fn OssCard(entry: OpenSourceEntry) -> impl IntoView {
     }
 }
 
-/// A headed list of cards, or nothing at all when `entries` is empty, so a file
-/// with only contributions shows no empty "Projects" heading.
+/// What is inside a heading's link: a chain link icon; the check mark CSS shows in
+/// its place while the link has the `copied` class; and "Link copied" for screen
+/// readers, in a status region that CSS shows it in while `copied` is set. Content
+/// that a status region shows is announced. Static, so that the browser's bundle
+/// carries a string rather than the code for more elements. The icons are stroked in
+/// the link's colour by `.oss-heading-link svg` in main.scss.
+const HEADING_LINK_CONTENT: &str = concat!(
+    r#"<svg class="icon-link" viewBox="0 0 16 16" aria-hidden="true">"#,
+    r#"<path d="M6.6 9.4l2.8-2.8M7.3 4.7l1.6-1.6a2.6 2.6 0 0 1 3.7 3.7l-1.6 1.6"#,
+    r#"M8.7 11.3l-1.6 1.6a2.6 2.6 0 0 1-3.7-3.7l1.6-1.6"/></svg>"#,
+    r#"<svg class="icon-copied" viewBox="0 0 16 16" aria-hidden="true">"#,
+    r#"<path d="M3.5 8.5l3 3 6-7"/></svg>"#,
+    r#"<span class="oss-copied-status" role="status"><span>Link copied</span></span>"#,
+);
+
+/// The link icon left of a heading on `/open-source`, shown while the heading is
+/// hovered or the icon has keyboard focus. A click copies the page's address with
+/// the heading's anchor (`https://…/open-source#mesa`), and for 2 s shows a check
+/// mark and says "Link copied" to screen readers; the page doesn't move. A browser
+/// with no clipboard, as on a page served over plain http, or one that refuses the
+/// copy, follows the link instead, which puts the anchor in the address bar. It is a
+/// real link underneath, so the browser's own "Copy link" works too.
+///
+/// Beside the heading rather than in it, so the heading's accessible name stays the
+/// name.
 #[component]
-fn OssSection(heading: &'static str, entries: Vec<OpenSourceEntry>) -> impl IntoView {
+fn HeadingLink(id: String, label: String) -> impl IntoView {
+    // Copies made in the last 2 s. The check mark shows while there are any, so a
+    // second click keeps it for 2 s from then.
+    let copies = RwSignal::new(0_u32);
+    let copied = move || copies.get() > 0;
+    let href = format!("#{id}");
+    let copy = move |ev: leptos::ev::MouseEvent| {
+        #[cfg(feature = "hydrate")]
+        {
+            // A middle click or one with a modifier key is the browser's: a new tab.
+            if ev.button() != 0 || ev.ctrl_key() || ev.meta_key() || ev.shift_key() || ev.alt_key()
+            {
+                return;
+            }
+            let Some(window) = web_sys::window() else {
+                return;
+            };
+            // Only in a secure context: absent over plain http.
+            let clipboard = window.navigator().clipboard();
+            if clipboard.is_undefined() {
+                return;
+            }
+            let location = window.location();
+            let (Ok(origin), Ok(path)) = (location.origin(), location.pathname()) else {
+                return;
+            };
+            ev.prevent_default();
+            let written = clipboard.write_text(&format!("{origin}{path}#{id}"));
+            let id = id.clone();
+            leptos::task::spawn_local(async move {
+                if wasm_bindgen_futures::JsFuture::from(written).await.is_ok() {
+                    copies.update(|n| *n += 1);
+                    set_timeout(
+                        move || copies.update(|n| *n -= 1),
+                        std::time::Duration::from_secs(2),
+                    );
+                } else {
+                    // Refused, as without permission: follow the link after all.
+                    let _ = location.set_hash(&id);
+                }
+            });
+        }
+        #[cfg(not(feature = "hydrate"))]
+        let _ = (ev, &id);
+    };
+    // Leptos attaches the handler to the link itself (its `delegation` feature is
+    // off), so it runs before the router's listener on `window`, which would take
+    // the click for a same-page navigation and jump to the heading. The router
+    // leaves a click alone once it is default-prevented.
+    view! {
+        <a
+            class="oss-heading-link"
+            class:copied=copied
+            href=href
+            aria-label=label
+            on:click=copy
+            inner_html=HEADING_LINK_CONTENT
+        ></a>
+    }
+}
+
+/// A headed list of cards, or nothing at all when `entries` is empty, so a file
+/// with only contributions shows no empty "Projects" heading. `ids` are the cards'
+/// heading ids, one per entry, from [`OpenSourceContent::card_ids`].
+///
+/// [`OpenSourceContent::card_ids`]: crate::open_source::OpenSourceContent::card_ids
+#[component]
+fn OssSection(
+    heading: &'static str,
+    id: &'static str,
+    entries: Vec<OpenSourceEntry>,
+    ids: Vec<String>,
+) -> impl IntoView {
     (!entries.is_empty()).then(|| {
         view! {
             <section class="oss-section">
-                <h2>{heading}</h2>
+                // Shrinks to the heading, so the link sits beside the centered text.
+                <div class="oss-section-head">
+                    <HeadingLink
+                        id=id.to_string()
+                        label=format!("Copy link to the {heading} section")
+                    />
+                    <h2 id=id>{heading}</h2>
+                </div>
                 <ul class="oss-cards">
                     {entries
                         .into_iter()
-                        .map(|entry| view! { <OssCard entry=entry /> })
+                        .zip(ids)
+                        .map(|(entry, id)| view! { <OssCard entry=entry id=id /> })
                         .collect_view()}
                 </ul>
             </section>
@@ -2371,12 +2483,24 @@ fn OpenSourcePage() -> impl IntoView {
                 match content.get() {
                     Some(Ok(Some(page))) => {
                         let intro = page.intro_text().map(str::to_string);
+                        // A #leptos link would find the stylesheet's <link> first.
+                        let (project_ids, contribution_ids) = page.card_ids(&[STYLESHEET_ID]);
                         view! {
                             <div class="open-source-page">
                                 <h1>"Open Source"</h1>
                                 {intro.map(|text| view! { <p class="oss-intro">{text}</p> })}
-                                <OssSection heading="Projects" entries=page.projects />
-                                <OssSection heading="Contributions" entries=page.contributions />
+                                <OssSection
+                                    heading="Projects"
+                                    id=PROJECTS_ID
+                                    entries=page.projects
+                                    ids=project_ids
+                                />
+                                <OssSection
+                                    heading="Contributions"
+                                    id=CONTRIBUTIONS_ID
+                                    entries=page.contributions
+                                    ids=contribution_ids
+                                />
                             </div>
                         }
                             .into_any()
@@ -3199,6 +3323,57 @@ mod ssr_tests {
         );
         assert!(body.contains("<li>one</li>"), "{body}");
         assert!(!body.contains("[P]("), "{body}");
+    }
+
+    /// Every heading has an id from its name, and a link to it beside it rather than
+    /// inside it, so the heading's accessible name stays the name.
+    #[tokio::test]
+    #[serial]
+    async fn open_source_headings_have_ids_and_links_to_them() {
+        let site = Site::new();
+        site.write_open_source(
+            "[[projects]]\nname = \"Mesa\"\nsummary = \"S\"\n\
+             [[contributions]]\nname = \"Linux kernel: amdgpu\"\nsummary = \"S\"\n",
+        );
+
+        let (status, body) = get("/open-source").await;
+        assert_eq!(status, StatusCode::OK);
+        let body = without_markers(&body);
+        for heading in [
+            r#"<h2 id="projects">Projects</h2>"#,
+            r#"<h2 id="contributions">Contributions</h2>"#,
+            r#"<h3 id="mesa">Mesa</h3>"#,
+            r#"<h3 id="linux-kernel-amdgpu">Linux kernel: amdgpu</h3>"#,
+        ] {
+            assert!(body.contains(heading), "{heading}: {body}");
+        }
+        for (href, label) in [
+            ("#projects", "Copy link to the Projects section"),
+            ("#contributions", "Copy link to the Contributions section"),
+            ("#mesa", "Copy link to the Mesa card"),
+            (
+                "#linux-kernel-amdgpu",
+                "Copy link to the Linux kernel: amdgpu card",
+            ),
+        ] {
+            let link = format!(r#"href="{href}" aria-label="{label}""#);
+            assert!(body.contains(&link), "{link}: {body}");
+        }
+    }
+
+    /// A card named after the stylesheet's `<link id="leptos">` gets an id of its own,
+    /// which a `#leptos-2` link finds.
+    #[tokio::test]
+    #[serial]
+    async fn an_open_source_card_named_leptos_gets_an_id_of_its_own() {
+        let site = Site::new();
+        site.write_open_source("[[projects]]\nname = \"Leptos\"\nsummary = \"S\"\n");
+
+        let (status, body) = get("/open-source").await;
+        assert_eq!(status, StatusCode::OK);
+        let body = without_markers(&body);
+        assert!(body.contains(r#"<h3 id="leptos-2">Leptos</h3>"#), "{body}");
+        assert_eq!(body.matches(r#"id="leptos""#).count(), 1, "{body}");
     }
 
     /// The `<footer>` start tag in a page's HTML.

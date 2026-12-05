@@ -1265,6 +1265,122 @@ img {
   }
 }
 
+// Holds a section's heading and its link (HeadingLink in src/app.rs): as wide as
+// the heading, and centered, so the link sits left of the heading's text.
+.oss-section-head {
+  position: relative;
+  width: fit-content;
+  margin: 0 auto;
+}
+
+// A link to a heading (/open-source#mesa) brings it up just under the fixed nav
+// bar, whose height is .main-content's padding-top. The same for a heading's link
+// icon when keyboard focus reaches it, which would otherwise count as on screen
+// under the nav bar.
+.oss-section h2,
+.oss-card h3,
+.oss-heading-link {
+  scroll-margin-top: calc(70px + 1.5rem);
+
+  @media (max-width: 768px) {
+    scroll-margin-top: calc(100px + 1rem);
+  }
+}
+
+// The link icon left of each heading. It hangs in the page's side margin, level
+// with the heading's first line, and shows while the heading is hovered or the link
+// has keyboard focus. Phones have no hover and almost no margin, so none there.
+// Under .open-source-page to outrank `.oss-card a`.
+.open-source-page .oss-heading-link {
+  position: absolute;
+  top: 0;
+  right: 100%;
+  padding-right: 0.5rem;
+  color: #888;
+  opacity: 0;
+  transition:
+    opacity 0.2s ease,
+    color 0.2s ease;
+
+  &:hover,
+  &.copied {
+    color: #1a1a1a;
+  }
+
+  // Keyboard focus rings the icon alone, in its own colour in every browser. Around
+  // the whole link, whose box runs up to the heading, the ring covered the heading's
+  // first letter.
+  &:focus-visible {
+    opacity: 1;
+    outline: none;
+
+    svg {
+      outline: 2px solid currentColor;
+      outline-offset: 2px;
+      border-radius: 2px;
+    }
+  }
+
+  // In a line like the heading's (same font, and the font size set below), raised
+  // so its middle is halfway up the capitals. Centred on the line, it sat 1-2px low
+  // beside an all-capitals section heading.
+  svg {
+    display: inline-block;
+    vertical-align: calc(0.5cap - 8px);
+    width: 16px;
+    height: 16px;
+    fill: none;
+    stroke: currentColor;
+    stroke-width: 1.5;
+    stroke-linecap: round;
+    stroke-linejoin: round;
+  }
+
+  .icon-copied,
+  &.copied .icon-link {
+    display: none;
+  }
+
+  &.copied .icon-copied {
+    display: inline-block;
+  }
+
+  // "Link copied", for screen readers only, and only while `copied` is set.
+  .oss-copied-status {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+    white-space: nowrap;
+
+    span {
+      display: none;
+    }
+  }
+
+  &.copied .oss-copied-status span {
+    display: inline;
+  }
+
+  @media (max-width: 768px) {
+    display: none;
+  }
+}
+
+.oss-section-head .oss-heading-link {
+  font-size: 1.5rem;
+}
+
+.oss-card-head .oss-heading-link {
+  font-size: 1.1rem;
+}
+
+.oss-section-head:hover .oss-heading-link,
+.oss-card-head:hover .oss-heading-link {
+  opacity: 1;
+}
+
 .oss-cards {
   list-style: none;
   padding: 0;
@@ -1302,6 +1418,7 @@ img {
 // The name and, when set, the project's website on one line; wraps under the name
 // on narrow screens rather than squeezing it.
 .oss-card-head {
+  position: relative;
   display: flex;
   flex-wrap: wrap;
   align-items: baseline;

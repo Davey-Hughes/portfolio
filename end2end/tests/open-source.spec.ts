@@ -581,3 +581,300 @@ test.describe("Open Source Page screenshots", () => {
     expect(lines).toEqual([1, 1]);
   });
 });
+
+test.describe("Open Source Page heading links", () => {
+  // Twice the pixels, so the ink checks below can tell half a pixel.
+  test.use({ deviceScaleFactor: 2 });
+
+  // Stands in for the browser's clipboard, which a headless browser may refuse to
+  // write without a permission prompt: records what the page copies. "missing" takes
+  // the clipboard away, as on a page served over plain http; "refusing" turns every
+  // write down, as a browser does without permission.
+  const fakeClipboard = (page: Page, kind: "working" | "missing" | "refusing" = "working") =>
+    page.addInitScript((kind) => {
+      const copied: string[] = [];
+      (window as unknown as { copied: string[] }).copied = copied;
+      Object.defineProperty(navigator, "clipboard", {
+        configurable: true,
+        value:
+          kind === "missing"
+            ? undefined
+            : {
+                writeText: (text: string) => {
+                  if (kind === "refusing") return Promise.reject(new DOMException("No", "NotAllowedError"));
+                  copied.push(text);
+                  return Promise.resolve();
+                },
+              },
+      });
+    }, kind);
+  const copied = (page: Page) =>
+    page.evaluate(() => (window as unknown as { copied: string[] }).copied);
+  const cardLink = (page: Page, name: string) =>
+    page.getByRole("link", { name: `Copy link to the ${name} card` });
+  const sectionLink = (page: Page, name: string) =>
+    page.getByRole("link", { name: `Copy link to the ${name} section` });
+  const heading = (page: Page, name: string) =>
+    page.getByRole("heading", { name, exact: true });
+  const opacity = (l: Locator) => l.evaluate((el) => getComputedStyle(el).opacity);
+  // The middle of what is drawn (anything darker than a light grey) in a box of the
+  // page, in page pixels from the top: where an icon or letters look to be, which
+  // their boxes don't tell.
+  const inkMiddle = async (page: Page, clip: { x: number; y: number; width: number; height: number }) => {
+    const png = (await page.screenshot({ clip })).toString("base64");
+    return page.evaluate(
+      async ([b64, y]) => {
+        const shot = new Image();
+        shot.src = `data:image/png;base64,${b64}`;
+        await shot.decode();
+        const canvas = document.createElement("canvas");
+        canvas.width = shot.width;
+        canvas.height = shot.height;
+        const ctx = canvas.getContext("2d")!;
+        ctx.drawImage(shot, 0, 0);
+        const { data } = ctx.getImageData(0, 0, shot.width, shot.height);
+        const inked = [...Array(shot.height).keys()].filter((row) =>
+          [...Array(shot.width).keys()].some((col) => data[(row * shot.width + col) * 4] < 200),
+        );
+        const middle = (inked[0] + inked[inked.length - 1] + 1) / 2;
+        return y + middle / devicePixelRatio;
+      },
+      [png, clip.y] as const,
+    );
+  };
+  // Where the fixed nav bar ends: what a heading must sit below to be seen.
+  const navBottom = async (page: Page) =>
+    (await page.locator(".navbar").boundingBox())!.y +
+    (await page.locator(".navbar").boundingBox())!.height;
+
+  test("each heading has an id its link points at", async ({ page }) => {
+    await page.goto("/open-source", { waitUntil: "networkidle" });
+
+    expect(
+      await page.locator(".oss-section h2").evaluateAll((els) => els.map((el) => el.id)),
+    ).toEqual(["projects", "contributions"]);
+    await expect(heading(page, "Fixture Upstream")).toHaveId("fixture-upstream");
+    await expect(cardLink(page, "Fixture Upstream")).toHaveAttribute(
+      "href",
+      "#fixture-upstream",
+    );
+    await expect(sectionLink(page, "Projects")).toHaveAttribute("href", "#projects");
+  });
+
+  test("shows a card's link icon left of its name on hover", async ({ page }) => {
+    await page.setViewportSize({ width: 1280, height: 900 });
+    await page.goto("/open-source", { waitUntil: "networkidle" });
+    const link = cardLink(page, "Unlinked Upstream");
+    const name = heading(page, "Unlinked Upstream");
+
+    expect(await opacity(link)).toBe("0");
+    await name.hover();
+    await expect.poll(() => opacity(link)).toBe("1");
+
+    const icon = (await link.boundingBox())!;
+    const text = (await name.boundingBox())!;
+    expect(icon.x + icon.width).toBeLessThanOrEqual(text.x);
+    expect(text.x - (icon.x + icon.width)).toBeLessThan(12);
+    // Level with the capitals: the U of Unlinked.
+    const svg = (await link.locator(".icon-link").boundingBox())!;
+    const iconMiddle = await inkMiddle(page, { ...svg, y: text.y, height: text.height });
+    const capital = await inkMiddle(page, { ...text, width: 8 });
+    expect(Math.abs(iconMiddle - capital)).toBeLessThanOrEqual(0.75);
+    // In the page's side margin: the name keeps the left edge it had.
+    const card = (await page.locator(".oss-card", { has: name }).boundingBox())!;
+    expect(text.x).toBeCloseTo(card.x, 0);
+  });
+
+  test("shows a section's link icon left of its centered heading", async ({ page }) => {
+    await page.setViewportSize({ width: 1280, height: 900 });
+    await page.goto("/open-source", { waitUntil: "networkidle" });
+    const link = sectionLink(page, "Contributions");
+    const name = heading(page, "Contributions");
+
+    await name.hover();
+    await expect.poll(() => opacity(link)).toBe("1");
+    const icon = (await link.boundingBox())!;
+    const text = (await name.boundingBox())!;
+    const pageBox = (await page.locator(".open-source-page").boundingBox())!;
+    expect(icon.x + icon.width).toBeLessThanOrEqual(text.x);
+    expect(text.x - (icon.x + icon.width)).toBeLessThan(12);
+    // Level with the heading's letters, all capitals. Centred on the line instead,
+    // the icon sat up to 2px low.
+    const svg = (await link.locator(".icon-link").boundingBox())!;
+    const iconMiddle = await inkMiddle(page, { ...svg, y: text.y, height: text.height });
+    const capitals = await inkMiddle(page, text);
+    expect(Math.abs(iconMiddle - capitals)).toBeLessThanOrEqual(0.75);
+    // The heading stays centered on the page.
+    expect(text.x + text.width / 2).toBeCloseTo(pageBox.x + pageBox.width / 2, -1);
+  });
+
+  test("shows the link icon on keyboard focus", async ({ page }) => {
+    await page.setViewportSize({ width: 1280, height: 900 });
+    await page.goto("/open-source", { waitUntil: "networkidle" });
+    const link = cardLink(page, "Unlinked Upstream");
+
+    await page.keyboard.press("Tab");
+    await link.focus();
+    await expect.poll(() => opacity(link)).toBe("1");
+  });
+
+  test("copies the heading's address without leaving the place", async ({ page }) => {
+    await fakeClipboard(page);
+    await page.setViewportSize({ width: 1280, height: 900 });
+    await page.goto("/open-source", { waitUntil: "networkidle" });
+    const name = heading(page, "Unlinked Upstream");
+    const link = cardLink(page, "Unlinked Upstream");
+
+    await name.scrollIntoViewIfNeeded();
+    const before = await page.evaluate(() => window.scrollY);
+    await name.hover();
+    await link.click();
+
+    await expect.poll(() => copied(page)).toEqual([
+      new URL("/open-source#unlinked-upstream", page.url()).href,
+    ]);
+    // A copy, not a jump: the address bar and the scroll position stay put.
+    await expect(page).toHaveURL(/\/open-source$/);
+    expect(await page.evaluate(() => window.scrollY)).toBe(before);
+    // The icon confirms the copy, and so does a status for screen readers, then the
+    // icon goes back to a link.
+    await expect(link).toHaveClass(/\bcopied\b/);
+    // Rendered text: the words are always there, hidden while there is no copy.
+    const status = link.getByRole("status");
+    await expect(status).toHaveText("Link copied", { useInnerText: true });
+    await expect(link).not.toHaveClass(/\bcopied\b/, { timeout: 5000 });
+    await expect(status).toHaveText("", { useInnerText: true });
+  });
+
+  test("keeps the check mark 2 s after the last of two clicks", async ({ page }) => {
+    await fakeClipboard(page);
+    await page.setViewportSize({ width: 1280, height: 900 });
+    await page.goto("/open-source", { waitUntil: "networkidle" });
+    const link = cardLink(page, "Unlinked Upstream");
+
+    await heading(page, "Unlinked Upstream").hover();
+    await link.click();
+    await page.waitForTimeout(1500);
+    await link.click();
+    // Past the first click's 2 s, well inside the second's.
+    await page.waitForTimeout(1000);
+    await expect(link).toHaveClass(/\bcopied\b/, { timeout: 1 });
+    await expect(link).not.toHaveClass(/\bcopied\b/, { timeout: 5000 });
+  });
+
+  test("follows the link when the browser refuses the copy", async ({ page }) => {
+    await fakeClipboard(page, "refusing");
+    await page.setViewportSize({ width: 1280, height: 900 });
+    await page.goto("/open-source", { waitUntil: "networkidle" });
+    const name = heading(page, "Markdown Upstream");
+    const link = cardLink(page, "Markdown Upstream");
+
+    await name.hover();
+    await link.click();
+
+    // The address bar then holds the address to copy by hand.
+    await expect(page).toHaveURL(/\/open-source#markdown-upstream$/);
+    await expect(name).toBeInViewport();
+    await expect(link).not.toHaveClass(/\bcopied\b/);
+  });
+
+  test("the focus ring around a link icon stays off its heading", async ({ page }) => {
+    await page.setViewportSize({ width: 1280, height: 900 });
+    await page.goto("/open-source", { waitUntil: "networkidle" });
+    // A key press first, so that focus from here on shows its ring.
+    await page.keyboard.press("Tab");
+    for (const [link, name] of [
+      [cardLink(page, "Unlinked Upstream"), "Unlinked Upstream"],
+      [sectionLink(page, "Contributions"), "Contributions"],
+    ] as const) {
+      // Mid-screen: under the nav bar, its see-through white would fade both shots.
+      await heading(page, name).evaluate((el) => el.scrollIntoView({ block: "center" }));
+      const text = (await heading(page, name).boundingBox())!;
+      // The start of the heading, beside the icon.
+      const clip = { x: text.x, y: text.y, width: 10, height: text.height };
+      const before = await page.screenshot({ clip });
+      await link.evaluate((el: HTMLElement) => el.focus({ preventScroll: true }));
+      await expect.poll(() => opacity(link)).toBe("1");
+      // There is a ring, round the icon,
+      expect(
+        await link.locator(".icon-link").evaluate((el) => getComputedStyle(el).outlineStyle),
+      ).toBe("solid");
+      // and it leaves the heading as it was.
+      expect((await page.screenshot({ clip })).equals(before)).toBe(true);
+    }
+  });
+
+  test("keyboard focus going back up leaves the link icon below the nav bar", async ({
+    page,
+  }) => {
+    await page.setViewportSize({ width: 1280, height: 500 });
+    await page.goto("/open-source", { waitUntil: "networkidle" });
+    const link = cardLink(page, "Fixture Project");
+    // The next stop after the icon: the card's name, which links out.
+    const name = heading(page, "Fixture Project").getByRole("link");
+
+    // The icon's row just under the nav bar: on screen, so the browser would see no
+    // need to scroll to it, but hidden.
+    const top = await link.evaluate((el) => el.getBoundingClientRect().top + window.scrollY);
+    await page.evaluate((y) => window.scrollTo(0, y), top - 20);
+    await name.evaluate((el: HTMLElement) => el.focus({ preventScroll: true }));
+    expect((await link.boundingBox())!.y).toBeLessThan(await navBottom(page));
+    await page.keyboard.press("Shift+Tab");
+
+    await expect(link).toBeFocused();
+    await expect(link).toBeInViewport();
+    expect((await link.boundingBox())!.y).toBeGreaterThanOrEqual(await navBottom(page));
+  });
+
+  test("follows the link when the browser has no clipboard", async ({ page }) => {
+    await fakeClipboard(page, "missing");
+    await page.setViewportSize({ width: 1280, height: 900 });
+    await page.goto("/open-source", { waitUntil: "networkidle" });
+    const name = heading(page, "Markdown Upstream");
+
+    await name.hover();
+    await cardLink(page, "Markdown Upstream").click();
+
+    await expect(page).toHaveURL(/\/open-source#markdown-upstream$/);
+    await expect(name).toBeInViewport();
+    expect((await name.boundingBox())!.y).toBeGreaterThanOrEqual(await navBottom(page));
+  });
+
+  // Headings with enough page under them to come up to the top: one near the end
+  // stops lower, where the page runs out.
+  for (const [width, height] of [
+    [1280, 600],
+    [375, 667],
+  ]) {
+    test(`an address with a heading's anchor opens at it, below the nav bar (${width}px)`, async ({
+      page,
+    }) => {
+      await page.setViewportSize({ width, height });
+      for (const [anchor, name] of [
+        ["fixture-upstream", "Fixture Upstream"],
+        ["contributions", "Contributions"],
+      ]) {
+        // From elsewhere, so each is a fresh load rather than a jump within the page.
+        await page.goto("about:blank");
+        await page.goto(`/open-source#${anchor}`, { waitUntil: "networkidle" });
+        const target = heading(page, name);
+        await expect(target).toBeInViewport();
+        const top = (await target.boundingBox())!.y;
+        expect(top).toBeGreaterThanOrEqual(await navBottom(page));
+        // Just below it, not somewhere further down the screen.
+        expect(top - (await navBottom(page))).toBeLessThan(60);
+      }
+    });
+  }
+
+  test("shows no link icons at phone width", async ({ page }) => {
+    await page.setViewportSize({ width: 375, height: 667 });
+    await page.goto("/open-source", { waitUntil: "networkidle" });
+
+    await heading(page, "Fixture Project").hover();
+    await expect(cardLink(page, "Fixture Project")).toBeHidden();
+    await expect(sectionLink(page, "Projects")).toBeHidden();
+    // The anchors still work there.
+    await expect(heading(page, "Fixture Project")).toHaveId("fixture-project");
+  });
+});

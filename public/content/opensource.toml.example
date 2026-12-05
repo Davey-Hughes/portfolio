@@ -9,6 +9,9 @@
 #
 # Cards render in the order they appear in this file.
 #
+# Each card's heading has its own link, made from its name: "Some Upstream" below
+# is /open-source#some-upstream. Renaming a card changes its link.
+#
 # `summary` takes Markdown: [text](url) for a link, lines starting with "- " for
 # bullet points (or "1. " for numbered ones), and a blank line between paragraphs.
 # A single newline starts a new line. Bold, italics and `code` work; headings,

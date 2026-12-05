@@ -198,6 +198,17 @@ Cards appear in file order. Unknown keys are rejected, so a typo such as
 `highlight` for `highlights` hides the page instead of quietly dropping that
 data. The server logs the parse error.
 
+Each heading has its own link: `/open-source#projects`, `/open-source#contributions`,
+and one per card made from its name. The name's letters a to z and digits are kept,
+in lower case, and whatever comes between them becomes a single dash, so "Linux
+kernel: amdgpu" is `#linux-kernel-amdgpu` and "C++" is `#c`. A name with no letter
+or digit gets `#card`. A link that is already taken, by a section heading, by a card
+further up, or `#leptos`, which the page's stylesheet uses, gets `-2` on the end
+(then `-3`, and so on). On a computer, hovering a heading shows a link icon beside
+it, and a click on the icon copies the address. Phones show no icon, but the links
+work there. Renaming a card changes its link, so links already shared stop pointing
+at it.
+
 `summary` takes Markdown, as a README does: `[text](https://…)` for a link, lines
 starting with `- ` for bullet points (or `1. ` for numbered ones), and a blank line
 between paragraphs. A single newline starts a new line. Links open in a new tab.
