@@ -195,6 +195,35 @@ pub fn generate_mosaic_layout(num_images: usize, config: &MosaicConfig) -> Vec<R
     let num_splits = num_images - 1;
 
     for _ in 0..num_splits {
+        // First, break down any rectangle that violates the aspect-ratio bounds
+        // (such as a tall multi-screen canvas on its initial splits) before
+        // running normal weighted mosaic splits.
+        if let Some(extreme_idx) = rectangles
+            .iter()
+            .enumerate()
+            .filter(|(_, r)| {
+                r.aspect_ratio() < config.min_aspect_ratio
+                    || r.aspect_ratio() > config.max_aspect_ratio
+            })
+            .max_by(|(_, a), (_, b)| a.area().total_cmp(&b.area()))
+            .map(|(i, _)| i)
+        {
+            let rect_to_split = rectangles[extreme_idx].clone();
+            if let Some((rect1, rect2, new_line)) =
+                try_split_extreme_rectangle(&rect_to_split, &lines, config, &mut rng)
+            {
+                rectangles.remove(extreme_idx);
+                // Don't count structural breakdown bands in `orientation_tracker`:
+                // they are intermediate partitions of an oversized canvas, not
+                // final cells, and counting them would drain portrait/landscape
+                // deficit before normal splitting starts.
+                rectangles.push(rect1);
+                rectangles.push(rect2);
+                lines.push(new_line);
+                continue;
+            }
+        }
+
         // Calculate weights for each rectangle based on area (bias toward larger)
         let total_area: f64 = rectangles.iter().map(Rectangle::area).sum();
         let weights: Vec<f64> = rectangles.iter().map(|r| r.area() / total_area).collect();
@@ -260,6 +289,96 @@ pub fn generate_mosaic_layout(num_images: usize, config: &MosaicConfig) -> Vec<R
     }
 
     rectangles
+}
+
+/// Pick a split coordinate along an oversized axis `[origin, origin + span]`.
+/// When a single cut can bring both halves within `max_valid`, pick inside that
+/// valid band; otherwise jitter near the middle so pieces shrink organically.
+fn pick_extreme_split_pos(
+    origin: f64,
+    span: f64,
+    min_child: f64,
+    max_valid: f64,
+    rng: &mut impl Rng,
+) -> Option<f64> {
+    let min_pos = origin + min_child;
+    let max_pos = origin + span - min_child;
+    if min_pos >= max_pos {
+        return None;
+    }
+
+    let (lo, hi) = if span <= 2.0 * max_valid {
+        (
+            (origin + span - max_valid).max(min_pos),
+            (origin + max_valid).min(max_pos),
+        )
+    } else {
+        (
+            (origin + span * 0.35).max(min_pos),
+            (origin + span * 0.65).min(max_pos),
+        )
+    };
+
+    Some(if lo < hi {
+        rng.random_range(lo..hi)
+    } else {
+        f64::midpoint(lo, hi).clamp(min_pos, max_pos)
+    })
+}
+
+/// Split a rectangle that already violates `min_aspect_ratio` or
+/// `max_aspect_ratio` along its long axis so its children move toward (or into)
+/// the valid aspect range. Unlike normal splits, intermediate children are
+/// allowed to remain out-of-range along the same axis when a single cut cannot
+/// resolve the aspect ratio (e.g., a 1200x6400 canvas with `min_aspect_ratio = 0.4`
+/// needs at least two horizontal cuts so every band is <= 3000px tall).
+fn try_split_extreme_rectangle(
+    rect: &Rectangle,
+    existing_lines: &[DivisionLine],
+    config: &MosaicConfig,
+    rng: &mut impl Rng,
+) -> Option<(Rectangle, Rectangle, DivisionLine)> {
+    if rect.aspect_ratio() < config.min_aspect_ratio {
+        // Too tall: must split horizontally.
+        let min_child_h = config
+            .min_cell_dimension
+            .max(rect.width / config.max_aspect_ratio);
+        let max_valid_h = rect.width / config.min_aspect_ratio;
+        let split_y = pick_extreme_split_pos(rect.y, rect.height, min_child_h, max_valid_h, rng)?;
+        let (start_x, end_x) = find_line_extent_horizontal(rect, split_y, existing_lines);
+        let rect1 = Rectangle::new(rect.x, rect.y, rect.width, split_y - rect.y);
+        let rect2 = Rectangle::new(rect.x, split_y, rect.width, rect.y + rect.height - split_y);
+        let line = DivisionLine {
+            start_x,
+            start_y: split_y,
+            end_x,
+            end_y: split_y,
+            is_horizontal: true,
+        };
+        return Some((rect1, rect2, line));
+    }
+
+    if rect.aspect_ratio() > config.max_aspect_ratio {
+        // Too wide: must split vertically.
+        let min_child_w = config
+            .min_cell_dimension
+            .max(rect.height * config.min_aspect_ratio);
+        let max_valid_w = rect.height * config.max_aspect_ratio;
+        let split_x = pick_extreme_split_pos(rect.x, rect.width, min_child_w, max_valid_w, rng)?;
+        let (start_y, end_y) = find_line_extent_vertical(rect, split_x, existing_lines);
+        let rect1 = Rectangle::new(rect.x, rect.y, split_x - rect.x, rect.height);
+        let rect2 = Rectangle::new(split_x, rect.y, rect.x + rect.width - split_x, rect.height);
+        let line = DivisionLine {
+            start_x: split_x,
+            start_y,
+            end_x: split_x,
+            end_y,
+            is_horizontal: false,
+        };
+        return Some((rect1, rect2, line));
+    }
+
+    None
 }
 
 /// Try to split a rectangle into two rectangles with orientation bias
@@ -345,60 +464,58 @@ fn try_horizontal_split(
     let min_y = rect.y + margin;
     let max_y = rect.y + rect.height - margin;
 
-    if min_y >= max_y {
-        return None;
-    }
-
     // Try multiple random positions to find a valid split
     // Bias AWAY from center to create more extreme aspect ratios
-    for _ in 0..10 {
-        // Pick position biased toward edges (creates one tall, one short rectangle)
-        let random_val = rng.random::<f64>();
-        let split_y = if random_val < 0.5 {
-            // Bias toward top edge (creates tall bottom rectangle)
-            let bias = random_val * 2.0; // 0.0 to 1.0
-            let bias_squared = bias * bias; // Stronger bias toward edge
-            min_y + (max_y - min_y) * bias_squared * 0.4 // Split in top 40% of range
-        } else {
-            // Bias toward bottom edge (creates tall top rectangle)
-            let bias = (random_val - 0.5) * 2.0; // 0.0 to 1.0
-            let bias_squared = bias * bias;
-            max_y - (max_y - min_y) * bias_squared * 0.4 // Split in bottom 40% of range
-        };
-
-        // Find where this horizontal line would intersect with existing vertical lines
-        let (start_x, end_x) = find_line_extent_horizontal(rect, split_y, existing_lines);
-
-        // Create the two new rectangles
-        let rect1 = Rectangle::new(rect.x, rect.y, rect.width, split_y - rect.y);
-        let rect2 = Rectangle::new(rect.x, split_y, rect.width, rect.y + rect.height - split_y);
-
-        // Check if the new rectangles would be valid
-        if split_is_valid(&rect1, &rect2, config) {
-            let line = DivisionLine {
-                start_x,
-                start_y: split_y,
-                end_x,
-                end_y: split_y,
-                is_horizontal: true,
+    if min_y < max_y {
+        for _ in 0..10 {
+            // Pick position biased toward edges (creates one tall, one short rectangle)
+            let random_val = rng.random::<f64>();
+            let split_y = if random_val < 0.5 {
+                // Bias toward top edge (creates tall bottom rectangle)
+                let bias = random_val * 2.0; // 0.0 to 1.0
+                let bias_squared = bias * bias; // Stronger bias toward edge
+                min_y + (max_y - min_y) * bias_squared * 0.4 // Split in top 40% of range
+            } else {
+                // Bias toward bottom edge (creates tall top rectangle)
+                let bias = (random_val - 0.5) * 2.0; // 0.0 to 1.0
+                let bias_squared = bias * bias;
+                max_y - (max_y - min_y) * bias_squared * 0.4 // Split in bottom 40% of range
             };
 
-            return Some((rect1, rect2, line));
+            // Find where this horizontal line would intersect with existing vertical lines
+            let (start_x, end_x) = find_line_extent_horizontal(rect, split_y, existing_lines);
+
+            // Create the two new rectangles
+            let rect1 = Rectangle::new(rect.x, rect.y, rect.width, split_y - rect.y);
+            let rect2 = Rectangle::new(rect.x, split_y, rect.width, rect.y + rect.height - split_y);
+
+            // Check if the new rectangles would be valid
+            if split_is_valid(&rect1, &rect2, config) {
+                let line = DivisionLine {
+                    start_x,
+                    start_y: split_y,
+                    end_x,
+                    end_y: split_y,
+                    is_horizontal: true,
+                };
+
+                return Some((rect1, rect2, line));
+            }
         }
     }
 
-    // Deterministic fallback. The edge-biased random samples above can miss the
-    // valid band entirely for extreme container aspect ratios — e.g. a very
-    // tall canvas, where only near-central cuts leave both halves within the
-    // allowed aspect range. Without this, the first split of such a container
-    // fails and, with no other rectangle to fall back to, the whole layout
-    // collapses to a single cell. Scan evenly spaced positions and take the
-    // valid one nearest the center.
-    if let Some(split_y) = scan_for_valid_split(min_y, max_y, |split_y| {
-        let rect1 = Rectangle::new(rect.x, rect.y, rect.width, split_y - rect.y);
-        let rect2 = Rectangle::new(rect.x, split_y, rect.width, rect.y + rect.height - split_y);
-        split_is_valid(&rect1, &rect2, config)
-    }) {
+    // Deterministic fallback. Uses the true `min_cell_dimension` bound so
+    // moderately sized rectangles can still be split when dense galleries run
+    // low on large cells, and scans evenly spaced positions nearest the center.
+    let strict_min_y = rect.y + config.min_cell_dimension;
+    let strict_max_y = rect.y + rect.height - config.min_cell_dimension;
+    if strict_min_y < strict_max_y
+        && let Some(split_y) = scan_for_valid_split(strict_min_y, strict_max_y, |split_y| {
+            let rect1 = Rectangle::new(rect.x, rect.y, rect.width, split_y - rect.y);
+            let rect2 = Rectangle::new(rect.x, split_y, rect.width, rect.y + rect.height - split_y);
+            split_is_valid(&rect1, &rect2, config)
+        })
+    {
         let (start_x, end_x) = find_line_extent_horizontal(rect, split_y, existing_lines);
         let rect1 = Rectangle::new(rect.x, rect.y, rect.width, split_y - rect.y);
         let rect2 = Rectangle::new(rect.x, split_y, rect.width, rect.y + rect.height - split_y);
@@ -444,54 +561,56 @@ fn try_vertical_split(
     let min_x = rect.x + margin;
     let max_x = rect.x + rect.width - margin;
 
-    if min_x >= max_x {
-        return None;
-    }
-
     // Try multiple random positions to find a valid split
     // Bias AWAY from center to create more extreme aspect ratios
-    for _ in 0..10 {
-        // Pick position biased toward edges (creates one wide, one narrow rectangle)
-        let random_val = rng.random::<f64>();
-        let split_x = if random_val < 0.5 {
-            // Bias toward left edge (creates wide right rectangle)
-            let bias = random_val * 2.0; // 0.0 to 1.0
-            let bias_squared = bias * bias; // Stronger bias toward edge
-            min_x + (max_x - min_x) * bias_squared * 0.4 // Split in left 40% of range
-        } else {
-            // Bias toward right edge (creates wide left rectangle)
-            let bias = (random_val - 0.5) * 2.0; // 0.0 to 1.0
-            let bias_squared = bias * bias;
-            max_x - (max_x - min_x) * bias_squared * 0.4 // Split in right 40% of range
-        };
-
-        // Find where this vertical line would intersect with existing horizontal lines
-        let (start_y, end_y) = find_line_extent_vertical(rect, split_x, existing_lines);
-
-        // Create the two new rectangles
-        let rect1 = Rectangle::new(rect.x, rect.y, split_x - rect.x, rect.height);
-        let rect2 = Rectangle::new(split_x, rect.y, rect.x + rect.width - split_x, rect.height);
-
-        // Check if the new rectangles would be valid
-        if split_is_valid(&rect1, &rect2, config) {
-            let line = DivisionLine {
-                start_x: split_x,
-                start_y,
-                end_x: split_x,
-                end_y,
-                is_horizontal: false,
+    if min_x < max_x {
+        for _ in 0..10 {
+            // Pick position biased toward edges (creates one wide, one narrow rectangle)
+            let random_val = rng.random::<f64>();
+            let split_x = if random_val < 0.5 {
+                // Bias toward left edge (creates wide right rectangle)
+                let bias = random_val * 2.0; // 0.0 to 1.0
+                let bias_squared = bias * bias; // Stronger bias toward edge
+                min_x + (max_x - min_x) * bias_squared * 0.4 // Split in left 40% of range
+            } else {
+                // Bias toward right edge (creates wide left rectangle)
+                let bias = (random_val - 0.5) * 2.0; // 0.0 to 1.0
+                let bias_squared = bias * bias;
+                max_x - (max_x - min_x) * bias_squared * 0.4 // Split in right 40% of range
             };
 
-            return Some((rect1, rect2, line));
+            // Find where this vertical line would intersect with existing horizontal lines
+            let (start_y, end_y) = find_line_extent_vertical(rect, split_x, existing_lines);
+
+            // Create the two new rectangles
+            let rect1 = Rectangle::new(rect.x, rect.y, split_x - rect.x, rect.height);
+            let rect2 = Rectangle::new(split_x, rect.y, rect.x + rect.width - split_x, rect.height);
+
+            // Check if the new rectangles would be valid
+            if split_is_valid(&rect1, &rect2, config) {
+                let line = DivisionLine {
+                    start_x: split_x,
+                    start_y,
+                    end_x: split_x,
+                    end_y,
+                    is_horizontal: false,
+                };
+
+                return Some((rect1, rect2, line));
+            }
         }
     }
 
     // Deterministic fallback — see `try_horizontal_split` for the rationale.
-    if let Some(split_x) = scan_for_valid_split(min_x, max_x, |split_x| {
-        let rect1 = Rectangle::new(rect.x, rect.y, split_x - rect.x, rect.height);
-        let rect2 = Rectangle::new(split_x, rect.y, rect.x + rect.width - split_x, rect.height);
-        split_is_valid(&rect1, &rect2, config)
-    }) {
+    let strict_min_x = rect.x + config.min_cell_dimension;
+    let strict_max_x = rect.x + rect.width - config.min_cell_dimension;
+    if strict_min_x < strict_max_x
+        && let Some(split_x) = scan_for_valid_split(strict_min_x, strict_max_x, |split_x| {
+            let rect1 = Rectangle::new(rect.x, rect.y, split_x - rect.x, rect.height);
+            let rect2 = Rectangle::new(split_x, rect.y, rect.x + rect.width - split_x, rect.height);
+            split_is_valid(&rect1, &rect2, config)
+        })
+    {
         let (start_y, end_y) = find_line_extent_vertical(rect, split_x, existing_lines);
         let rect1 = Rectangle::new(rect.x, rect.y, split_x - rect.x, rect.height);
         let rect2 = Rectangle::new(split_x, rect.y, rect.x + rect.width - split_x, rect.height);
@@ -733,6 +852,30 @@ fn grid_line(value: f64, extent: f64, grid_precision: u32) -> u32 {
     line + 1
 }
 
+/// Scale the vertical CSS Grid track count for tall canvases so row snapping
+/// stays fine (~24px/track at 1200px width, `grid_precision = 100`) without
+/// exceeding a safe CSS Grid track budget or letting track gaps crowd out tracks.
+fn scaled_grid_rows(max_x: f64, max_y: f64, grid_precision: u32) -> u32 {
+    const MAX_GRID_ROWS: u32 = 1000;
+    if max_x <= 0.0 || max_y <= 0.0 || !max_x.is_finite() || !max_y.is_finite() {
+        return grid_precision;
+    }
+
+    let cap = grid_precision.max(MAX_GRID_ROWS);
+    let target = (0.5 * (max_y / max_x) * f64::from(grid_precision)).round();
+    if !target.is_finite() {
+        return cap;
+    }
+
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "guarded finite, clamped to [grid_precision, cap] and rounded to an integer"
+    )]
+    let rows = target.clamp(f64::from(grid_precision), f64::from(cap)) as u32;
+    rows
+}
+
 /// Convert mosaic rectangles to CSS Grid coordinates
 pub fn rectangles_to_grid_layout(
     rectangles: &[Rectangle],
@@ -752,14 +895,17 @@ pub fn rectangles_to_grid_layout(
         .max_by(f64::total_cmp)
         .unwrap_or(1.0);
 
+    let grid_cols = grid_precision;
+    let grid_rows = scaled_grid_rows(max_x, max_y, grid_precision);
+
     // Convert each rectangle to grid coordinates
     let cells: Vec<MosaicCell> = rectangles
         .iter()
         .map(|rect| {
-            let col_start = grid_line(rect.x, max_x, grid_precision);
-            let col_end = grid_line(rect.x + rect.width, max_x, grid_precision);
-            let row_start = grid_line(rect.y, max_y, grid_precision);
-            let row_end = grid_line(rect.y + rect.height, max_y, grid_precision);
+            let col_start = grid_line(rect.x, max_x, grid_cols);
+            let col_end = grid_line(rect.x + rect.width, max_x, grid_cols);
+            let row_start = grid_line(rect.y, max_y, grid_rows);
+            let row_end = grid_line(rect.y + rect.height, max_y, grid_rows);
 
             MosaicCell {
                 row_start,
@@ -772,8 +918,8 @@ pub fn rectangles_to_grid_layout(
 
     MosaicLayout {
         cells,
-        grid_rows: grid_precision,
-        grid_cols: grid_precision,
+        grid_rows,
+        grid_cols,
         container_height,
     }
 }
@@ -791,14 +937,21 @@ pub fn generate_mosaic_with_images(
     // Generate the mosaic rectangles
     let rectangles = generate_mosaic_layout(num_images, config);
 
-    // Assign images to rectangles
+    // Assign images to rectangles, convert the matched rectangles to grid
+    // coordinates, then sort matched `(cell, img_idx)` pairs in visual grid
+    // reading order (top to bottom, left to right) so DOM order and
+    // above-the-fold eager loading match the rendered grid.
     let assignments = assign_images_to_layout(&rectangles, image_aspects);
+    let (assigned_rectangles, image_order): (Vec<Rectangle>, Vec<usize>) =
+        assignments.into_iter().unzip();
 
-    // Convert to grid layout
-    let layout = rectangles_to_grid_layout(&rectangles, grid_precision, container_height);
+    let mut layout =
+        rectangles_to_grid_layout(&assigned_rectangles, grid_precision, container_height);
 
-    // Extract the image order (sorted by the order rectangles appear in the layout)
-    let image_order: Vec<usize> = assignments.iter().map(|(_, img_idx)| *img_idx).collect();
+    let mut paired: Vec<(MosaicCell, usize)> = layout.cells.into_iter().zip(image_order).collect();
+    paired.sort_by_key(|(cell, _)| (cell.row_start, cell.col_start));
+    let (cells, image_order): (Vec<MosaicCell>, Vec<usize>) = paired.into_iter().unzip();
+    layout.cells = cells;
 
     (layout, image_order)
 }
@@ -891,6 +1044,278 @@ mod tests {
         for _ in 0..300 {
             let layout = generate_mosaic_layout(23, &config);
             assert_eq!(layout.len(), 23, "every photo must get its own cell");
+        }
+    }
+
+    #[test]
+    fn generate_fills_large_tall_galleries() {
+        for &num_images in &[32usize, 50, 100] {
+            let container_height = 600.0 * (count_as_f64(num_images) / 3.0);
+            let config = MosaicConfig {
+                container_width: 1200.0,
+                container_height,
+                min_cell_dimension: 180.0,
+                min_aspect_ratio: 0.4,
+                max_aspect_ratio: 3.0,
+                orientation_bias: None,
+            };
+
+            for _ in 0..20 {
+                let layout = generate_mosaic_layout(num_images, &config);
+                assert_eq!(
+                    layout.len(),
+                    num_images,
+                    "expected {num_images} cells for 1200x{container_height} canvas"
+                );
+
+                let expected_area = config.container_width * config.container_height;
+                let total_area: f64 = layout.iter().map(Rectangle::area).sum();
+                assert!(
+                    (total_area - expected_area).abs() < 1e-3,
+                    "layout area {total_area} must equal canvas area {expected_area} (no gaps or overlaps)"
+                );
+
+                for rect in &layout {
+                    assert!(
+                        rect.width >= config.min_cell_dimension - 1e-6,
+                        "cell width {} below minimum {}",
+                        rect.width,
+                        config.min_cell_dimension
+                    );
+                    assert!(
+                        rect.height >= config.min_cell_dimension - 1e-6,
+                        "cell height {} below minimum {}",
+                        rect.height,
+                        config.min_cell_dimension
+                    );
+                    assert!(
+                        rect.aspect_ratio() >= config.min_aspect_ratio - 1e-6,
+                        "cell aspect {} below minimum {}",
+                        rect.aspect_ratio(),
+                        config.min_aspect_ratio
+                    );
+                    assert!(
+                        rect.aspect_ratio() <= config.max_aspect_ratio + 1e-6,
+                        "cell aspect {} above maximum {}",
+                        rect.aspect_ratio(),
+                        config.max_aspect_ratio
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn rectangles_to_grid_layout_scales_rows_for_tall_canvas() {
+        let container_width = 1200.0;
+        let container_height = 6400.0;
+        let rectangles = vec![
+            Rectangle::new(0.0, 0.0, 1200.0, 200.0),
+            Rectangle::new(0.0, 200.0, 1200.0, 6200.0),
+        ];
+
+        let layout = rectangles_to_grid_layout(&rectangles, 100, container_height);
+
+        assert_eq!(layout.grid_cols, 100);
+        assert!(
+            layout.grid_rows > layout.grid_cols,
+            "tall canvas ({container_width}x{container_height}) should scale grid_rows above {}, got {}",
+            layout.grid_cols,
+            layout.grid_rows
+        );
+        assert!(
+            layout.grid_rows <= 1000,
+            "grid_rows {} should stay within CSS Grid safe track cap",
+            layout.grid_rows
+        );
+        for cell in &layout.cells {
+            assert!(cell.row_start < cell.row_end);
+            assert!(cell.col_start < cell.col_end);
+            assert!(cell.row_end <= layout.grid_rows + 1);
+            assert!(cell.col_end <= layout.grid_cols + 1);
+        }
+    }
+
+    #[test]
+    fn scaled_grid_rows_handles_edge_cases() {
+        assert_eq!(scaled_grid_rows(1200.0, 1200.0, 100), 100, "square canvas");
+        assert_eq!(scaled_grid_rows(1200.0, 600.0, 100), 100, "wide canvas");
+        assert_eq!(
+            scaled_grid_rows(1200.0, 6400.0, 100),
+            267,
+            "32-photo tall canvas"
+        );
+        assert_eq!(
+            scaled_grid_rows(1200.0, 40000.0, 100),
+            1000,
+            "capped at safe track limit"
+        );
+        assert_eq!(scaled_grid_rows(0.0, 6400.0, 100), 100, "zero width");
+        assert_eq!(scaled_grid_rows(f64::NAN, 6400.0, 100), 100, "NaN width");
+    }
+
+    #[test]
+    fn generate_fills_wide_canvas() {
+        let config = MosaicConfig {
+            container_width: 6400.0,
+            container_height: 1200.0,
+            min_cell_dimension: 180.0,
+            min_aspect_ratio: 0.4,
+            max_aspect_ratio: 2.5,
+            orientation_bias: None,
+        };
+        for _ in 0..20 {
+            let layout = generate_mosaic_layout(16, &config);
+            assert_eq!(layout.len(), 16);
+            for rect in &layout {
+                assert!(rect.aspect_ratio() >= config.min_aspect_ratio - 1e-6);
+                assert!(rect.aspect_ratio() <= config.max_aspect_ratio + 1e-6);
+            }
+        }
+    }
+
+    #[test]
+    fn generate_mosaic_with_images_pairs_each_photo_with_its_matched_cell() {
+        // 6 extreme portraits and 6 landscapes: extremeness ordering puts all 6
+        // portraits ahead of the landscapes (|ln(0.45)| > |ln(1.8)|). If
+        // `generate_mosaic_with_images` pairs `layout.cells` in unaligned
+        // rectangle order against `image_order`, portraits and landscapes get
+        // scrambled into mismatched cells.
+        let mut aspects = Vec::new();
+        for i in 0..6 {
+            aspects.push((i, 0.45)); // portrait
+        }
+        for i in 6..12 {
+            aspects.push((i, 1.8)); // landscape
+        }
+
+        let config = MosaicConfig {
+            container_width: 1200.0,
+            container_height: 2400.0,
+            min_cell_dimension: 180.0,
+            min_aspect_ratio: 0.4,
+            max_aspect_ratio: 3.0,
+            orientation_bias: Some(calculate_orientation_bias(&aspects)),
+        };
+
+        for _ in 0..20 {
+            let (layout, image_order) = generate_mosaic_with_images(12, &aspects, &config, 100);
+            assert_eq!(layout.cells.len(), 12);
+            assert_eq!(image_order.len(), 12);
+
+            let mut sorted_order = image_order.clone();
+            sorted_order.sort_unstable();
+            assert_eq!(sorted_order, (0..12).collect::<Vec<_>>());
+
+            // Cells must be emitted in visual reading order (top-to-bottom, left-to-right).
+            for pair in layout.cells.windows(2) {
+                assert!(
+                    (pair[0].row_start, pair[0].col_start)
+                        <= (pair[1].row_start, pair[1].col_start),
+                    "cells out of reading order: {:?} before {:?}",
+                    pair[0],
+                    pair[1]
+                );
+            }
+
+            let cell_aspect = |cell: &MosaicCell| {
+                let w =
+                    f64::from(cell.col_end - cell.col_start) / f64::from(layout.grid_cols) * 1200.0;
+                let h = f64::from(cell.row_end - cell.row_start) / f64::from(layout.grid_rows)
+                    * layout.container_height;
+                w / h
+            };
+
+            // Snap-safe no-inversion invariant: thresholds (< 0.70, > 1.45) sit
+            // well beyond the ~6% grid-snapping margin around 0.83 and 1.2, so
+            // a snapped cell past either threshold had that orientation pre-snap.
+            // A portrait can only overflow into a clearly landscape cell once no
+            // clearly portrait cell is left holding a landscape (and vice versa).
+            let portrait_in_landscape = layout
+                .cells
+                .iter()
+                .zip(image_order.iter())
+                .any(|(c, &idx)| cell_aspect(c) > 1.45 && idx < 6);
+            let landscape_in_portrait = layout
+                .cells
+                .iter()
+                .zip(image_order.iter())
+                .any(|(c, &idx)| cell_aspect(c) < 0.70 && idx >= 6);
+
+            assert!(
+                !(portrait_in_landscape && landscape_in_portrait),
+                "orientation inversion: a portrait landed in a >1.45 cell while a landscape landed in a <0.70 cell"
+            );
+        }
+    }
+
+    #[test]
+    fn generate_mosaic_with_images_preserves_grid_invariants_for_large_galleries() {
+        for &n in &[32usize, 50, 100] {
+            let aspects: Vec<(usize, f64)> = (0..n)
+                .map(|i| {
+                    let ratio = match i % 8 {
+                        0 => 0.65,
+                        1 => 0.8,
+                        _ => 1.5,
+                    };
+                    (i, ratio)
+                })
+                .collect();
+            let container_height = 600.0 * (count_as_f64(n) / 3.0);
+            let config = MosaicConfig {
+                container_width: 1200.0,
+                container_height,
+                min_cell_dimension: 180.0,
+                min_aspect_ratio: 0.4,
+                max_aspect_ratio: 3.0,
+                orientation_bias: Some(calculate_orientation_bias(&aspects)),
+            };
+
+            let (layout, image_order) = generate_mosaic_with_images(n, &aspects, &config, 100);
+            assert_eq!(layout.cells.len(), n);
+
+            let mut sorted_order = image_order.clone();
+            sorted_order.sort_unstable();
+            assert_eq!(sorted_order, (0..n).collect::<Vec<_>>());
+
+            // Safe CSS Grid track/gap headroom even at 12px gaps.
+            assert!(
+                f64::from(layout.grid_rows - 1) * 12.0 < container_height,
+                "grid_rows {} with 12px gaps would overflow {container_height}px",
+                layout.grid_rows
+            );
+
+            // Reading order, non-degenerate spans, in-bounds lines, exact full coverage,
+            // and pairwise non-overlap.
+            let mut covered_area: u64 = 0;
+            for (i, cell) in layout.cells.iter().enumerate() {
+                assert!(cell.row_start >= 1 && cell.row_start < cell.row_end);
+                assert!(cell.row_end <= layout.grid_rows + 1);
+                assert!(cell.col_start >= 1 && cell.col_start < cell.col_end);
+                assert!(cell.col_end <= layout.grid_cols + 1);
+                if i > 0 {
+                    let prev = &layout.cells[i - 1];
+                    assert!((prev.row_start, prev.col_start) <= (cell.row_start, cell.col_start));
+                }
+                covered_area += u64::from(cell.row_end - cell.row_start)
+                    * u64::from(cell.col_end - cell.col_start);
+
+                for other in &layout.cells[i + 1..] {
+                    let overlaps = cell.row_start < other.row_end
+                        && other.row_start < cell.row_end
+                        && cell.col_start < other.col_end
+                        && other.col_start < cell.col_end;
+                    assert!(!overlaps, "cells overlap: {cell:?} and {other:?}");
+                }
+            }
+
+            let expected_grid_area = u64::from(layout.grid_rows) * u64::from(layout.grid_cols);
+            assert_eq!(
+                covered_area, expected_grid_area,
+                "grid cells must tile the full {}x{} grid without gaps",
+                layout.grid_cols, layout.grid_rows
+            );
         }
     }
 

@@ -700,6 +700,51 @@ mod tests {
     }
 
     #[test]
+    fn build_gallery_data_uses_mosaic_for_large_galleries() {
+        use crate::types::GalleryConfig;
+
+        let config = GalleryConfig {
+            use_mosaic: Some(true),
+            mosaic_cache_duration: Some(3600),
+            ..Default::default()
+        };
+
+        // 32 photos mirrors the live film gallery (mostly 3:2 landscape, a few
+        // portrait and near-square); 50 verifies headroom as galleries grow.
+        for &count in &[32usize, 50] {
+            let photos: Vec<PhotoInfo> = (0..count)
+                .map(|i| {
+                    let (w, h) = match i % 8 {
+                        0 => (6000, 9000),   // portrait
+                        1 => (14000, 17000), // near-square portrait
+                        _ => (10500, 7000),  // 3:2 landscape
+                    };
+                    photo(&format!("film_{i}.jpg"), w, h)
+                })
+                .collect();
+
+            let mut expected_names: Vec<String> =
+                photos.iter().map(|p| p.filename.clone()).collect();
+            expected_names.sort();
+
+            for _ in 0..20 {
+                let (data, _ttl) = build_gallery_data(photos.clone(), Some(&config));
+                assert_eq!(data.photos.len(), count);
+                let layout = data.mosaic_layout.as_ref().unwrap_or_else(|| {
+                    panic!(
+                        "gallery of {count} photos with use_mosaic=true must not fall back to plain grid"
+                    )
+                });
+                assert_eq!(layout.cells.len(), count);
+                let mut actual_names: Vec<String> =
+                    data.photos.iter().map(|p| p.filename.clone()).collect();
+                actual_names.sort();
+                assert_eq!(actual_names, expected_names);
+            }
+        }
+    }
+
+    #[test]
     fn mosaic_cache_set_then_get_returns_arc() {
         let mut cache = MosaicCache::new();
         let data = empty_gallery_data();
