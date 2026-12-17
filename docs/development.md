@@ -32,7 +32,7 @@ and serves the site with live reload at http://127.0.0.1:4000 (reload port
 `4001`). Both addresses are set in the `[package.metadata.leptos]` section of
 [`Cargo.toml`](../Cargo.toml).
 
-Other useful commands (also listed in `CLAUDE.md`):
+Other useful commands:
 
 ```bash
 cargo leptos build              # one-off build; good for checking it compiles

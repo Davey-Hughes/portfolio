@@ -155,8 +155,8 @@ ssr = [
 
 # `priority = -1` lets the individual `allow`s below override the group; without it
 # Cargo rejects the table as ambiguous. Everything not listed here is expected to be
-# fixed rather than silenced — reach for a scoped `#[allow]` with a comment at the
-# offending site before adding a line to this list.
+# fixed rather than silenced — reach for a scoped `#[expect(lint, reason = "...")]` at
+# the offending site before adding a line to this list.
 [lints.clippy]
 pedantic = { level = "warn", priority = -1 }
 
