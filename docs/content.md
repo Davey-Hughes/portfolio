@@ -35,15 +35,18 @@ When a change shows:
 
 - The running server watches `IMAGES_DIR`. When a file is added, changed or deleted
   on the server itself, on its own disk or through its mount of a network share, it
-  sees that within about a second and prunes the matching cache entries. Pages show
+  sees that within about a second and prunes the matching cache entries. While files
+  keep changing, as in a long upload, it does so about every two seconds. Pages show
   the change within about 15 seconds, since the server keeps each rendered page that
   long.
 - The watcher doesn't see changes made from another machine on a network share such
-  as NFS, and it ignores a change to a file's modification time alone, such as
-  `touch`. Those show once the server's photo lists expire: within 10 minutes on a
-  photo page, 5 minutes on a gallery with a plain grid, and the gallery's
-  `mosaic_cache_duration` on a mosaic gallery, which is an hour unless set. The home
-  gallery's `gallery.toml` in this repository sets it to an hour too.
+  as NFS, and it ignores a change to a file's modification time alone, unless the
+  program opens the file for writing to make it. GNU `touch` does that; the BusyBox
+  `touch` in the Docker image doesn't. Changes the watcher misses show once the
+  server's photo lists expire: within 10 minutes on a photo page, 5 minutes on a
+  gallery with a plain grid, and the gallery's `mosaic_cache_duration` on a mosaic
+  gallery, which is an hour unless set. The home gallery's `gallery.toml` in this
+  repository sets it to an hour too.
 - A new profile photo or favicon shows on the next page the server renders.
 
 ### Filenames, titles, and ordering

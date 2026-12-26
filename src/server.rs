@@ -19,6 +19,22 @@ static MOSAIC_CACHE: std::sync::LazyLock<Arc<Mutex<MosaicCache>>> =
 static ALL_PHOTOS_CACHE: std::sync::LazyLock<Arc<Mutex<AllPhotosCache>>> =
     std::sync::LazyLock::new(|| Arc::new(Mutex::new(AllPhotosCache::new())));
 
+/// How many times [`invalidate_caches`] has run.
+///
+/// A list goes into its cache only if this is the same as before its files were read.
+/// Otherwise a walk that began before a change and ended after the caches were cleared
+/// would put the old list back until it expires.
+#[cfg(feature = "ssr")]
+static INVALIDATIONS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The current count of [`INVALIDATIONS`]. Compare it with the cache's lock held:
+/// `invalidate_caches` counts first and then takes the lock, so a list that gets in
+/// before the count is cleared after it.
+#[cfg(feature = "ssr")]
+fn invalidations() -> u64 {
+    INVALIDATIONS.load(std::sync::atomic::Ordering::SeqCst)
+}
+
 #[cfg(feature = "ssr")]
 struct CachedMosaic {
     data: Arc<GalleryData>,
@@ -287,6 +303,7 @@ pub async fn get_home_gallery_data() -> Result<Arc<GalleryData>, ServerFnError> 
             Err(_) => log!("MOSAIC_CACHE lock poisoned (read); regenerating"),
         }
 
+        let read_at = invalidations();
         let photos = crate::gallery::load_home_photos();
         // While the root looks unmounted, an empty home gallery is the directory
         // the server made for itself: fail the load, and don't cache it, so the page
@@ -301,7 +318,10 @@ pub async fn get_home_gallery_data() -> Result<Arc<GalleryData>, ServerFnError> 
         let result = Arc::new(data);
 
         match MOSAIC_CACHE.lock() {
-            Ok(mut cache) => cache.set(cache_key, Arc::clone(&result), ttl),
+            Ok(mut cache) if invalidations() == read_at => {
+                cache.set(cache_key, Arc::clone(&result), ttl);
+            }
+            Ok(_) => {}
             Err(_) => log!("MOSAIC_CACHE lock poisoned (write); skipping cache"),
         }
 
@@ -409,13 +429,17 @@ pub async fn get_all_gallery_photos() -> Result<AllPhotos, ServerFnError> {
             Err(_) => log!("ALL_PHOTOS_CACHE lock poisoned (read); regenerating"),
         }
 
+        let read_at = invalidations();
         // During an outage with no photo in sight at all, the lookup fails.
         let Some(all) = load_all_photos() else {
             return Err(ServerFnError::new("the images root holds no galleries"));
         };
 
         match ALL_PHOTOS_CACHE.lock() {
-            Ok(mut cache) => cache.set(all.clone(), all_photos_ttl(&all)),
+            Ok(mut cache) if invalidations() == read_at => {
+                cache.set(all.clone(), all_photos_ttl(&all));
+            }
+            Ok(_) => {}
             Err(_) => log!("ALL_PHOTOS_CACHE lock poisoned (write); skipping cache"),
         }
 
@@ -474,6 +498,7 @@ pub async fn get_gallery_data_by_name(
             Err(_) => log!("MOSAIC_CACHE lock poisoned (read); regenerating"),
         }
 
+        let read_at = invalidations();
         // Only galleries that exist are cached; a missing one is looked up each time.
         let Some((gallery_path, photos)) = crate::gallery::load_gallery(&gallery_name) else {
             // "No such gallery" becomes a 404, so be sure of it.
@@ -495,7 +520,10 @@ pub async fn get_gallery_data_by_name(
         let result = Arc::new(data);
 
         match MOSAIC_CACHE.lock() {
-            Ok(mut cache) => cache.set(cache_key, Arc::clone(&result), ttl),
+            Ok(mut cache) if invalidations() == read_at => {
+                cache.set(cache_key, Arc::clone(&result), ttl);
+            }
+            Ok(_) => {}
             Err(_) => log!("MOSAIC_CACHE lock poisoned (write); skipping cache"),
         }
 
@@ -599,6 +627,7 @@ pub fn prewarm_all_photos_cache() {
 
     log!("Pre-warming all-photos cache...");
 
+    let read_at = invalidations();
     let Some(all) = load_all_photos() else {
         log!("All-photos cache not pre-warmed: the images root holds no galleries");
         return;
@@ -612,10 +641,11 @@ pub fn prewarm_all_photos_cache() {
         ""
     };
     match ALL_PHOTOS_CACHE.lock() {
-        Ok(mut cache) => {
+        Ok(mut cache) if invalidations() == read_at => {
             cache.set(all, ttl);
             log!("All-photos cache pre-warmed successfully, for {ttl} s{why}");
         }
+        Ok(_) => log!("All-photos cache not pre-warmed: a photo changed meanwhile"),
         Err(_) => log!("Failed to acquire lock for all-photos cache pre-warming"),
     }
 }
@@ -1029,6 +1059,179 @@ mod tests {
         use notify::EventKind;
         assert!(!watch_event_is_relevant(EventKind::Any));
         assert!(!watch_event_is_relevant(EventKind::Other));
+    }
+
+    #[test]
+    fn only_changes_reach_the_watchers_queue() {
+        use notify::event::{AccessKind, AccessMode, CreateKind, Flag, MetadataKind, ModifyKind};
+        use notify::{Event, EventKind};
+
+        let queued = |event: Event| {
+            let (tx, rx) = std::sync::mpsc::channel();
+            queue_change(&tx, Ok(event.add_path("home/a.jpg".into())));
+            rx.try_recv().is_ok()
+        };
+
+        // On Linux, opening a file to read it, or a folder to list it, gives `Open(Any)`.
+        for kind in [
+            EventKind::Access(AccessKind::Open(AccessMode::Any)),
+            EventKind::Access(AccessKind::Close(AccessMode::Read)),
+            EventKind::Modify(ModifyKind::Metadata(MetadataKind::Any)),
+            EventKind::Other,
+        ] {
+            assert!(!queued(Event::new(kind)), "{kind:?}");
+        }
+        for kind in [
+            EventKind::Create(CreateKind::File),
+            EventKind::Access(AccessKind::Close(AccessMode::Write)),
+        ] {
+            assert!(queued(Event::new(kind)), "{kind:?}");
+        }
+        assert!(
+            queued(Event::new(EventKind::Other).set_flag(Flag::Rescan)),
+            "the system dropped events, and one may have been a change"
+        );
+    }
+
+    #[test]
+    fn changes_are_applied_in_batches_and_again_once_they_stop() {
+        use std::time::Duration;
+
+        const HOUR: Duration = Duration::from_secs(3600);
+        let applied = |max_wait| {
+            let (tx, rx) = std::sync::mpsc::channel();
+            for name in ["a", "b", "b"] {
+                tx.send(vec![format!("images/home/{name}.jpg").into()])
+                    .unwrap();
+            }
+            drop(tx);
+            let mut batches = Vec::new();
+            let root = std::path::Path::new("images");
+            apply_changes(&rx, root, HOUR, max_wait, |needles| {
+                let mut needles: Vec<String> = needles.iter().cloned().collect();
+                needles.sort();
+                batches.push(needles);
+            });
+            batches
+        };
+
+        assert_eq!(applied(HOUR), [["home_a_w", "home_b_w"]]);
+        // The limit is always up here, so every change is applied as it comes. The
+        // empty batch is the one that follows the last change.
+        let each: [&[&str]; 4] = [&["home_a_w"], &["home_b_w"], &["home_b_w"], &[]];
+        assert_eq!(applied(Duration::ZERO), each);
+    }
+
+    #[test]
+    fn a_change_made_while_a_batch_is_applied_gets_its_own() {
+        use std::time::Duration;
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        tx.send(vec!["images/home/a.jpg".into()]).unwrap();
+        let mut tx = Some(tx);
+        let mut batches = Vec::new();
+        let root = std::path::Path::new("images");
+        let hour = Duration::from_secs(3600);
+        apply_changes(&rx, root, Duration::ZERO, hour, |needles| {
+            batches.extend(needles.iter().cloned());
+            // Dropping the sender ends the loop, once what it sent has been read.
+            if let Some(tx) = tx.take() {
+                tx.send(vec!["images/home/b.jpg".into()]).unwrap();
+            }
+        });
+        assert_eq!(batches, ["home_a_w", "home_b_w"]);
+    }
+
+    /// Opens the named pipe `path` for writing once `reader` has opened it for reading.
+    /// Panics when the reader ends without doing so, or takes over ten seconds. An
+    /// ordinary open would wait for it forever and hang the test run.
+    #[cfg(target_os = "linux")]
+    fn open_pipe_once_read<T>(
+        path: &std::path::Path,
+        reader: &std::thread::ScopedJoinHandle<'_, T>,
+    ) -> std::fs::File {
+        use std::os::unix::fs::OpenOptionsExt;
+        use std::time::{Duration, Instant};
+
+        // From Linux's `fcntl.h`, since std doesn't name it. With it, opening a pipe
+        // that has no reader fails at once.
+        const O_NONBLOCK: i32 = 0o4000;
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            // Checked before the open: a reader seen to have ended can't open it later.
+            let ended = reader.is_finished();
+            let opened = std::fs::OpenOptions::new()
+                .write(true)
+                .custom_flags(O_NONBLOCK)
+                .open(path);
+            match opened {
+                Ok(pipe) => return pipe,
+                Err(err) => assert!(
+                    !ended && Instant::now() < deadline,
+                    "nothing opened {} for reading: {err}",
+                    path.display()
+                ),
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    /// Adds a photo and clears the caches while `load` is reading the gallery, and
+    /// returns how many photos `load` finds then and on the next call.
+    ///
+    /// Opening a named pipe waits for its other end, which holds `load` in the middle
+    /// of its walk, after it has listed the folder.
+    #[cfg(target_os = "linux")]
+    fn counts_around_a_change_during(load: impl Fn() -> usize + Sync) -> (usize, usize) {
+        let root = images_dir_with_gallery("home", "");
+        unsafe { std::env::remove_var("GALLERY_PATH") };
+        let _images_dir = EnvVarGuard::set("IMAGES_DIR", root.path());
+        let home = root.path().join("home");
+        let pipe = home.join("pipe.jpg");
+        let made = std::process::Command::new("mkfifo").arg(&pipe).status();
+        assert!(made.unwrap().success());
+
+        invalidate_caches();
+        let during = std::thread::scope(|scope| {
+            let loading = scope.spawn(&load);
+            let held = open_pipe_once_read(&pipe, &loading);
+            // `load` opens the file again for its size, which must not wait too.
+            std::fs::remove_file(&pipe).unwrap();
+            std::fs::copy(home.join("photo.jpg"), &pipe).unwrap();
+            std::fs::copy(home.join("photo.jpg"), home.join("new.jpg")).unwrap();
+            invalidate_caches();
+            drop(held);
+            loading.join().unwrap()
+        });
+        let after = load();
+        invalidate_caches();
+        (during, after)
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[serial_test::serial]
+    fn a_list_read_before_a_change_is_not_cached_after_it() {
+        let home = || block_on(get_home_gallery_data()).unwrap().photos.len();
+        assert_eq!(counts_around_a_change_during(home), (2, 3));
+
+        let by_name = || {
+            let data = block_on(get_gallery_data_by_name("home".to_string()));
+            data.unwrap().unwrap().photos.len()
+        };
+        assert_eq!(counts_around_a_change_during(by_name), (2, 3));
+
+        let all = || block_on(get_all_gallery_photos()).unwrap().photos.len();
+        assert_eq!(counts_around_a_change_during(all), (2, 3));
+
+        // The pre-warm returns nothing, so read what it left: the list from before the
+        // change if it was cached, a fresh one if not.
+        let prewarmed = || {
+            prewarm_all_photos_cache();
+            all()
+        };
+        assert_eq!(counts_around_a_change_during(prewarmed), (3, 3));
     }
 
     fn block_on<F: std::future::Future>(future: F) -> F::Output {
@@ -1537,7 +1740,9 @@ mod tests {
 ///
 /// Filters out:
 /// - `Access(_)` — reads. Serving an image generates these constantly and
-///   they don't change on-disk state.
+///   they don't change on-disk state. The exception is `Close(Write)`: a program has
+///   finished writing a file. On a network share, closing is what sends the last of
+///   the data, so it can come well after the last `Modify`.
 /// - `Modify(Metadata(_))` — chmod / utime / xattr churn. Tools like rsync
 ///   or syncthing stamp mtimes; that shouldn't blow away the layout cache.
 /// - `Any` / `Other` at the top level — we'd rather miss an exotic event
@@ -1545,11 +1750,12 @@ mod tests {
 #[cfg(feature = "ssr")]
 fn watch_event_is_relevant(kind: notify::EventKind) -> bool {
     use notify::EventKind;
-    use notify::event::ModifyKind;
+    use notify::event::{AccessKind, AccessMode, ModifyKind};
     matches!(
         kind,
         EventKind::Create(_)
             | EventKind::Remove(_)
+            | EventKind::Access(AccessKind::Close(AccessMode::Write))
             | EventKind::Modify(
                 ModifyKind::Data(_) | ModifyKind::Name(_) | ModifyKind::Any | ModifyKind::Other
             )
@@ -1562,6 +1768,8 @@ fn watch_event_is_relevant(kind: notify::EventKind) -> bool {
 #[cfg(feature = "ssr")]
 pub fn invalidate_caches() {
     use leptos::logging::log;
+
+    INVALIDATIONS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
 
     match MOSAIC_CACHE.lock() {
         Ok(mut cache) => cache.clear_all(),
@@ -1663,11 +1871,74 @@ fn delete_matching_cache_files(
     deleted
 }
 
+/// Queue the paths of a change for the watcher's thread.
+///
+/// Reads are dropped here rather than after the queue, where each would restart the
+/// quiet period: a busy site may never go half a second without one.
+///
+/// A rescan event means the system dropped events because too many were waiting. It has
+/// no path, but it is queued so that the in-memory lists are read again.
+#[cfg(feature = "ssr")]
+fn queue_change(
+    tx: &std::sync::mpsc::Sender<Vec<std::path::PathBuf>>,
+    result: notify::Result<notify::Event>,
+) {
+    match result {
+        Ok(event) if watch_event_is_relevant(event.kind) || event.need_rescan() => {
+            let _ = tx.send(event.paths);
+        }
+        Ok(_) => {}
+        Err(err) => leptos::logging::log!("Image watcher: event error: {err}"),
+    }
+}
+
+/// Gather queued changes into batches and call `apply` with each batch's cache filename
+/// needles, until the watcher is gone. The needles are empty when no change had a path
+/// under `images_root`; the in-memory lists still need clearing then.
+///
+/// A batch ends after `quiet` without a change. While changes keep coming, `apply`
+/// also runs about every `max_wait`, and then once more after they stop, even with
+/// nothing new to prune. Some programs set a file's modification time just after they
+/// close it, which doesn't count as a change, so a list read right after the last
+/// change may hold the wrong time.
+#[cfg(feature = "ssr")]
+fn apply_changes(
+    rx: &std::sync::mpsc::Receiver<Vec<std::path::PathBuf>>,
+    images_root: &std::path::Path,
+    quiet: std::time::Duration,
+    max_wait: std::time::Duration,
+    mut apply: impl FnMut(&std::collections::HashSet<String>),
+) {
+    use std::collections::HashSet;
+    use std::time::Instant;
+
+    while let Ok(mut paths) = rx.recv() {
+        let mut needles = HashSet::new();
+        let mut waiting_since = Instant::now();
+        loop {
+            needles.extend(
+                paths
+                    .iter()
+                    .filter_map(|path| cache_filename_needle(images_root, path)),
+            );
+            if waiting_since.elapsed() >= max_wait {
+                apply(&std::mem::take(&mut needles));
+                waiting_since = Instant::now();
+            }
+            match rx.recv_timeout(quiet) {
+                Ok(more) => paths = more,
+                Err(_) => break,
+            }
+        }
+        apply(&needles);
+    }
+}
+
 /// Watch `images_dir` recursively and, when files change, (a) delete the
 /// matching compressed-cache entries under `cache_dir` and (b) invalidate
 /// the in-memory galleries caches. Events are debounced — a burst of moves
 /// (e.g. dragging a folder of photos in) collapses to one cleanup after
-/// activity settles.
+/// activity settles, or one about every two seconds while it lasts.
 ///
 /// Runs on a dedicated `std::thread` because `notify` delivers events via a
 /// sync `mpsc` channel and the loop blocks indefinitely; the tokio blocking
@@ -1676,7 +1947,6 @@ fn delete_matching_cache_files(
 pub fn spawn_image_watcher(images_dir: String, cache_dir: String) {
     use leptos::logging::log;
     use notify::{RecommendedWatcher, RecursiveMode, Watcher};
-    use std::collections::HashSet;
     use std::path::{Path, PathBuf};
     use std::sync::mpsc;
     use std::time::Duration;
@@ -1704,9 +1974,7 @@ pub fn spawn_image_watcher(images_dir: String, cache_dir: String) {
 
         let (tx, rx) = mpsc::channel();
         let mut watcher = match RecommendedWatcher::new(
-            move |res| {
-                let _ = tx.send(res);
-            },
+            move |res| queue_change(&tx, res),
             notify::Config::default(),
         ) {
             Ok(w) => w,
@@ -1729,49 +1997,10 @@ pub fn spawn_image_watcher(images_dir: String, cache_dir: String) {
         );
 
         let quiet = Duration::from_millis(500);
-        loop {
-            // Block until something happens. A recv error means the sender was
-            // dropped, i.e. the watcher is gone — nothing left to do.
-            let Ok(first) = rx.recv() else { return };
-
-            let mut events = Vec::new();
-            match first {
-                Ok(ev) => events.push(ev),
-                Err(err) => log!("Image watcher: event error: {err}"),
-            }
-
-            // Drain follow-up events within the quiet window so a burst of
-            // filesystem activity collapses to a single invalidation.
-            while let Ok(res) = rx.recv_timeout(quiet) {
-                match res {
-                    Ok(ev) => events.push(ev),
-                    Err(err) => log!("Image watcher: event error: {err}"),
-                }
-            }
-
-            // Collect unique cache-filename needles from relevant events.
-            // Irrelevant events (reads, metadata churn) are filtered by
-            // `watch_event_is_relevant` — see its doc comment for details.
-            let mut needles: HashSet<String> = HashSet::new();
-            let mut had_relevant_event = false;
-            for event in &events {
-                if !watch_event_is_relevant(event.kind) {
-                    continue;
-                }
-                had_relevant_event = true;
-                for path in &event.paths {
-                    if let Some(needle) = cache_filename_needle(&images_root, path) {
-                        needles.insert(needle);
-                    }
-                }
-            }
-
-            if !had_relevant_event {
-                continue;
-            }
-
+        let max_wait = Duration::from_secs(2);
+        apply_changes(&rx, &images_root, quiet, max_wait, |needles| {
             if !needles.is_empty() {
-                let deleted = delete_matching_cache_files(&cache_root, &needles);
+                let deleted = delete_matching_cache_files(&cache_root, needles);
                 if deleted > 0 {
                     log!("Image watcher: removed {deleted} stale compressed cache file(s)");
                 }
@@ -1779,7 +2008,7 @@ pub fn spawn_image_watcher(images_dir: String, cache_dir: String) {
 
             log!("Image directory changed; invalidating in-memory caches");
             invalidate_caches();
-        }
+        });
     });
 }
 
