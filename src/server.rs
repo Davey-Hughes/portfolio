@@ -866,10 +866,10 @@ mod tests {
     }
 
     #[test]
-    fn cache_filename_needle_uses_w_suffix_for_image_extensions() {
+    fn cache_filename_needle_is_the_photos_own_prefix_for_image_extensions() {
         let root = std::path::Path::new("/srv/images");
         let needle = cache_filename_needle(root, &root.join("home/sunset.jpg")).unwrap();
-        assert_eq!(needle, "home_sunset_w");
+        assert_eq!(needle, "home_sunset");
     }
 
     #[test]
@@ -877,21 +877,12 @@ mod tests {
         let root = std::path::Path::new("/srv/images");
         let needle = cache_filename_needle(root, &root.join("home/Sunset.JPG")).unwrap();
         // Extension match is case-insensitive; the prefix preserves filename case.
-        assert_eq!(needle, "home_Sunset_w");
+        assert_eq!(needle, "home_Sunset");
     }
 
     #[test]
-    fn cache_filename_needle_uses_broad_suffix_for_non_image() {
+    fn cache_filename_needle_ends_in_an_underscore_for_anything_else() {
         let root = std::path::Path::new("/srv/images");
-        // gallery.toml — config sibling: invalidate broadly.
-        let needle = cache_filename_needle(root, &root.join("travel/gallery.toml")).unwrap();
-        assert_eq!(needle, "travel_gallery_");
-    }
-
-    #[test]
-    fn cache_filename_needle_uses_broad_suffix_for_directory() {
-        let root = std::path::Path::new("/srv/images");
-        // No extension — treat as directory-ish so we catch descendant caches.
         let needle = cache_filename_needle(root, &root.join("travel/iceland")).unwrap();
         assert_eq!(needle, "travel_iceland_");
     }
@@ -919,7 +910,7 @@ mod tests {
         std::fs::write(cache.join("home_other_w800_q80_l1.webp"), b"c").unwrap();
 
         let mut needles = HashSet::new();
-        needles.insert("home_sunset_w".to_string());
+        needles.insert("home_sunset".to_string());
 
         let deleted = delete_matching_cache_files(cache, &needles);
         assert_eq!(deleted, 2);
@@ -948,10 +939,53 @@ mod tests {
     }
 
     #[test]
+    fn a_change_prunes_the_files_of_that_photo_or_folder_only() {
+        let root = std::path::Path::new("/srv/images");
+        let photos = [
+            "g/a",
+            "g/a/west",
+            "g/a_west",
+            "g/a%5Fwest",
+            "g/mt/x",
+            "g/mt._b/x",
+            "g/雪, 1 & 2/x",
+        ];
+        for (changed, expected) in [
+            ("g/a.jpg", &["g/a"][..]),
+            ("g/a", &["g/a/west"]),
+            ("g/a_west.JPG", &["g/a_west"]),
+            ("g/a%5Fwest.jpg", &["g/a%5Fwest"]),
+            ("g/mt", &["g/mt/x"]),
+            ("g/mt._b", &["g/mt._b/x"]),
+            ("g/雪, 1 & 2", &["g/雪, 1 & 2/x"]),
+            ("g/mt.toml", &[]),
+            ("g", &photos),
+        ] {
+            let dir = tempfile::TempDir::new().unwrap();
+            let cache_file = |photo: &str| {
+                let prefix = crate::image_cache::cache_prefix(photo);
+                dir.path().join(format!("{prefix}_w2400_q90_l1.webp"))
+            };
+            for photo in photos {
+                std::fs::write(cache_file(photo), b"webp").unwrap();
+            }
+            let needle = cache_filename_needle(root, &root.join(changed)).unwrap();
+
+            delete_matching_cache_files(dir.path(), &[needle].into());
+
+            let pruned: Vec<&str> = photos
+                .into_iter()
+                .filter(|photo| !cache_file(photo).exists())
+                .collect();
+            assert_eq!(pruned, expected, "{changed} changed");
+        }
+    }
+
+    #[test]
     fn delete_matching_cache_files_handles_missing_cache_dir() {
         use std::collections::HashSet;
         let mut needles = HashSet::new();
-        needles.insert("anything_w".to_string());
+        needles.insert("anything".to_string());
         let deleted =
             delete_matching_cache_files(std::path::Path::new("/no/such/dir/abc123"), &needles);
         assert_eq!(deleted, 0);
@@ -1115,10 +1149,10 @@ mod tests {
             batches
         };
 
-        assert_eq!(applied(HOUR), [["home_a_w", "home_b_w"]]);
+        assert_eq!(applied(HOUR), [["home_a", "home_b"]]);
         // The limit is always up here, so every change is applied as it comes. The
         // empty batch is the one that follows the last change.
-        let each: [&[&str]; 4] = [&["home_a_w"], &["home_b_w"], &["home_b_w"], &[]];
+        let each: [&[&str]; 4] = [&["home_a"], &["home_b"], &["home_b"], &[]];
         assert_eq!(applied(Duration::ZERO), each);
     }
 
@@ -1139,7 +1173,7 @@ mod tests {
                 tx.send(vec!["images/home/b.jpg".into()]).unwrap();
             }
         });
-        assert_eq!(batches, ["home_a_w", "home_b_w"]);
+        assert_eq!(batches, ["home_a", "home_b"]);
     }
 
     /// Opens the named pipe `path` for writing once `reader` has opened it for reading.
@@ -1791,31 +1825,25 @@ pub(crate) fn expire_all_photos_cache() {
     }
 }
 
-/// Translate a source path under `images_root` into a filename needle that
-/// matches the compressed-cache entries produced for it by
-/// `image_cache::process_and_cache_image`. Cache files are named
-/// `{prefix}_w{w}_q{q}_l1.webp`, where `prefix` is the path relative to
-/// `images_root` with `/` (and `\`) replaced by `_` and the extension
-/// stripped.
+/// What [`delete_matching_cache_files`] looks for when `source`, a path under
+/// `images_root`, changes: for an image, the [`cache_prefix`] of its cache files. A
+/// path that is gone can't be asked whether it was a folder, so anything else counts as
+/// one and gives its own prefix, extension and all, and a `_`, which starts the prefix
+/// of every photo inside. For a file such as `gallery.toml` that matches nothing. A
+/// folder named like an image, such as `trip.jpg/`, is taken for a photo, so the old
+/// sizes of the photos in it wait for the cleanup at the next start.
 ///
-/// For image-extension paths we return `{prefix}_w` (matches that one
-/// file's variants). For anything else — directories, `.toml` siblings,
-/// unknown extensions — we return `{prefix}_`, which is broader: it also
-/// catches cache files for descendants of a renamed/deleted folder, at
-/// the cost of occasional over-invalidation when a sibling source's name
-/// happens to share a prefix.
+/// [`cache_prefix`]: crate::image_cache::cache_prefix
 #[cfg(feature = "ssr")]
 fn cache_filename_needle(
     images_root: &std::path::Path,
     source: &std::path::Path,
 ) -> Option<String> {
     let relative = source.strip_prefix(images_root).ok()?;
-    let no_ext = relative.with_extension("");
-    let s = no_ext.to_string_lossy();
-    if s.is_empty() {
+    if relative.as_os_str().is_empty() {
         return None;
     }
-    let prefix = s.replace(['/', '\\'], "_");
+    let prefix = |path: &std::path::Path| crate::image_cache::cache_prefix(&path.to_string_lossy());
 
     let is_image = source
         .extension()
@@ -1830,13 +1858,16 @@ fn cache_filename_needle(
         });
 
     Some(if is_image {
-        format!("{prefix}_w")
+        prefix(&relative.with_extension(""))
     } else {
-        format!("{prefix}_")
+        prefix(relative) + "_"
     })
 }
 
-/// Remove every file in `cache_dir` whose name starts with any of `needles`.
+/// Remove the cache files in `cache_dir` that any of `needles` stands for (see
+/// [`cache_filename_needle`]). A photo's prefix never ends in `_`, so one that does is
+/// a folder's.
+///
 /// Errors are logged but otherwise ignored — a stale cache entry is harmless
 /// (the next request will simply regenerate it), so we don't want a cleanup
 /// failure to mask the in-memory invalidation that follows.
@@ -1861,7 +1892,13 @@ fn delete_matching_cache_files(
         let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
             continue;
         };
-        if needles.iter().any(|n| name.starts_with(n)) {
+        let Some(prefix) = crate::image_cache::cache_file_prefix(name) else {
+            continue;
+        };
+        let matches = |needle: &String| {
+            prefix == needle || (needle.ends_with('_') && prefix.starts_with(needle.as_str()))
+        };
+        if needles.iter().any(matches) {
             match std::fs::remove_file(&path) {
                 Ok(()) => deleted += 1,
                 Err(err) => log!("Image watcher: failed to remove {}: {err}", path.display()),

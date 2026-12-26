@@ -59,7 +59,7 @@ impl CacheEntry {
         // Cache filename without timestamp - makes cache persistent.
         let cache_filename = format!(
             "{}{}",
-            path_without_ext.replace(['/', '\\'], "_"),
+            cache_prefix(path_without_ext),
             cache_file_ending(width, quality)
         );
 
@@ -69,6 +69,20 @@ impl CacheEntry {
             cache_path: PathBuf::from(cache_dir).join(&cache_filename),
         })
     }
+}
+
+/// How the names of a photo's cache files start: its path under the images directory,
+/// without the extension, as one file name.
+///
+/// A `_` here is always a folder boundary. A `_` in a name becomes `%5F`, and a `%`
+/// becomes `%25`, so that a name with a real `%5F` in it stays distinct. If `a_b.jpg` and
+/// `a/b.jpg` shared a cache file, then whenever their times matched, one photo's picture
+/// would be served at the other's address.
+pub(crate) fn cache_prefix(path_without_ext: &str) -> String {
+    path_without_ext
+        .replace('%', "%25")
+        .replace('_', "%5F")
+        .replace(std::path::is_separator, "_")
 }
 
 /// How the name of a cache file of this size ends, after the photo's path.
@@ -922,10 +936,8 @@ pub fn cleanup_cache(images_dir: &str, cache_dir: &str) {
     );
 }
 
-/// The path-encoded prefix `process_and_cache_image` gives the cache files of each
-/// photo in `images_dir`, for [`cleanup_cache`] to tell orphans by. Building it from
-/// the photos avoids the ambiguous reverse decoding that once deleted cache files for
-/// any photo whose name contained `_` or `_w`.
+/// The [`cache_prefix`] of each photo in `images_dir`, for [`cleanup_cache`] to tell
+/// orphans by.
 ///
 /// `None` when some photos may be out of sight, so that no cache file counts as an
 /// orphan: once the share is back those photos would have to be made again. A NAS
@@ -987,14 +999,12 @@ fn prefixes_unless_out_of_sight(
     }
 }
 
-/// Parse the source-path prefix out of a cache filename.
+/// The [`cache_prefix`] that a cache file's name starts with, or `None` when
+/// `filename` isn't a cache file's.
 ///
-/// Cache files are named `{prefix}_w{W}_q{Q}_l{V}.webp`. The prefix encodes
-/// the source path with `/` (and `\`) replaced by `_`, so it can itself
-/// contain underscores and even `_w` substrings (e.g. `home_walking`). We
-/// strip the deterministic right-hand `_w<digits>_q<digits>_l<digits>.webp`
-/// tail instead of trying to reverse the path encoding, which is lossy.
-fn cache_file_prefix(filename: &str) -> Option<&str> {
+/// The prefix can itself contain `_w` (`home/walking` gives `home_walking`), so the
+/// `_w<digits>_q<digits>_l<digits>.webp` ending is cut off from the right.
+pub(crate) fn cache_file_prefix(filename: &str) -> Option<&str> {
     let stripped = filename.strip_suffix(".webp")?;
     let head = strip_underscore_digit_segment(stripped, "_l")?;
     let head = strip_underscore_digit_segment(head, "_q")?;
@@ -1015,9 +1025,8 @@ fn strip_underscore_digit_segment<'a>(s: &'a str, sep: &str) -> Option<&'a str> 
 }
 
 /// Walk `images_dir` recursively and collect the set of valid cache-file
-/// prefixes — the same encoding `process_and_cache_image` produces for each
-/// source file. Used by `cleanup_cache` to decide whether a cache file's
-/// source still exists.
+/// prefixes, the [`cache_prefix`] of each source file. Used by `cleanup_cache` to
+/// decide whether a cache file's source still exists.
 ///
 /// `Err`, naming the path, when part of `images_dir` can't be read: a source may
 /// be there but out of sight. What isn't there at all (`images_dir` itself, a file
@@ -1077,7 +1086,7 @@ fn collect_valid_prefixes_recursive(
             continue;
         };
         let no_ext = relative.with_extension("");
-        let encoded = no_ext.to_string_lossy().replace(['/', '\\'], "_");
+        let encoded = cache_prefix(&no_ext.to_string_lossy());
         if !encoded.is_empty() {
             out.insert(encoded);
         }
@@ -1724,12 +1733,11 @@ pub(crate) mod tests {
 
     #[test]
     fn cache_file_prefix_handles_underscore_in_source_name() {
-        // Source path `home/space_needle.jpg` encodes to `home_space_needle`.
-        // The lossy old code split on the first `_w` and replaced every `_`
-        // with `/`, mangling this. The new parser strips from the right.
+        let prefix = cache_prefix("home/space_needle");
+        assert_eq!(prefix, "home_space%5Fneedle");
         assert_eq!(
-            cache_file_prefix("home_space_needle_w2400_q80_l1.webp"),
-            Some("home_space_needle")
+            cache_file_prefix(&format!("{prefix}_w2400_q80_l1.webp")),
+            Some(prefix.as_str())
         );
     }
 
@@ -1767,36 +1775,79 @@ pub(crate) mod tests {
         fs::write(images.join("home/notes.txt"), b"x").unwrap();
 
         let prefixes = collect_valid_prefixes(images.to_str().unwrap()).unwrap();
-        let expected: HashSet<String> =
-            ["home_sunset", "home_space_needle", "travel_iceland_glacier"]
-                .into_iter()
-                .map(String::from)
-                .collect();
+        let expected: HashSet<String> = [
+            "home_sunset",
+            "home_space%5Fneedle",
+            "travel_iceland_glacier",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
         assert_eq!(prefixes, expected);
     }
 
+    // All with the same time, so only its name can tell one photo's cache file from
+    // another's.
     #[test]
-    fn cleanup_cache_keeps_caches_for_underscored_source_names() {
-        // Regression: the previous `_` → `/` reverse decoded
-        // `nature_space_needle` as `nature/space/needle`, found no source, and
-        // wrongly deleted the cache. The new code looks up the literal prefix
-        // in the set built from a directory walk.
+    #[serial] // reads GALLERY_PATH, which other tests set
+    fn photos_with_similar_paths_each_keep_their_own_cache_file() {
+        unsafe { std::env::remove_var("GALLERY_PATH") };
         let dir = TempDir::new().unwrap();
         let images = dir.path().join("images");
         let cache = dir.path().join("cache");
-        fs::create_dir_all(&images).unwrap();
+        let (images_dir, cache_dir) = (images.to_str().unwrap(), cache.to_str().unwrap());
+        let photos = [
+            "g/a_b.png",
+            "g/a/b.png",
+            "g_a/b.png",
+            "g/a%5Fb.png",
+            "g/a%255Fb.png",
+            "g/mt._b/雪, 100% & é.png",
+            "g/mt._b_雪, 100% & é.png",
+        ];
+        for (name, width) in photos.into_iter().zip(1..) {
+            let path = images.join(name);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            image::RgbImage::new(width, 4).save(&path).unwrap();
+            let file = fs::File::options().write(true).open(&path).unwrap();
+            file.set_modified(source_time()).unwrap();
+            process_and_cache_image(images_dir, cache_dir, name, 2400, 90).unwrap();
+        }
+
+        cleanup_cache(images_dir, cache_dir);
+
+        for (name, width) in photos.into_iter().zip(1..) {
+            let Lookup::Cached(webp) = cached_image(images_dir, cache_dir, name, 2400, 90) else {
+                panic!("{name} isn't cached");
+            };
+            let picture = image::load_from_memory(&webp).unwrap();
+            assert_eq!(picture.width(), width, "{name} has another photo's picture");
+        }
+    }
+
+    // `nature_bee_2` is the name for `nature/bee/2`. Older servers also gave it to
+    // `nature/bee_2`, so what such a file shows can't be told from its name.
+    #[test]
+    #[serial] // reads GALLERY_PATH, which other tests set
+    fn a_cache_file_with_an_unescaped_underscore_is_not_served_and_is_removed() {
+        unsafe { std::env::remove_var("GALLERY_PATH") };
+        let dir = TempDir::new().unwrap();
+        let images = dir.path().join("images");
+        let cache = dir.path().join("cache");
+        let (images_dir, cache_dir) = (images.to_str().unwrap(), cache.to_str().unwrap());
         fs::create_dir_all(&cache).unwrap();
-        write_jpeg(&images.join("nature/space_needle.jpg"), STUB);
+        let photo = images.join("nature/bee_2.jpg");
+        write_image(&photo);
+        let old = cache.join("nature_bee_2_w2400_q90_l1.webp");
+        fs::write(&old, b"made before").unwrap();
+        let file = fs::File::options().write(true).open(&old).unwrap();
+        file.set_modified(fs::metadata(&photo).unwrap().modified().unwrap())
+            .unwrap();
 
-        let kept = cache.join("nature_space_needle_w2400_q80_l1.webp");
-        fs::write(&kept, b"webp").unwrap();
-
-        cleanup_cache(images.to_str().unwrap(), cache.to_str().unwrap());
-
-        assert!(
-            kept.exists(),
-            "cache for an existing source with `_` in its name must survive cleanup"
-        );
+        let found = cached_image(images_dir, cache_dir, "nature/bee_2.jpg", 2400, 90);
+        assert!(matches!(found, Lookup::Missing), "the old file was served");
+        cleanup_cache(images_dir, cache_dir);
+        assert!(!old.exists(), "the old file was kept");
     }
 
     #[test]
@@ -2140,9 +2191,9 @@ pub(crate) mod tests {
         write_image(&photo);
         let photo_time = fs::metadata(&photo).unwrap().modified().unwrap();
         let [current, larger, older_encoder, orphan] = [
-            "nature_mt._baker_mt._baker_w2400_q90_l1.webp",
-            "nature_mt._baker_mt._baker_w4000_q90_l1.webp",
-            "nature_mt._baker_mt._baker_w2400_q90_l0.webp",
+            "nature_mt.%5Fbaker_mt.%5Fbaker_w2400_q90_l1.webp",
+            "nature_mt.%5Fbaker_mt.%5Fbaker_w4000_q90_l1.webp",
+            "nature_mt.%5Fbaker_mt.%5Fbaker_w2400_q90_l0.webp",
             "nature_gone_w2400_q90_l1.webp",
         ]
         .map(|name| {

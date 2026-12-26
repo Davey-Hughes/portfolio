@@ -99,13 +99,24 @@ Only the photo page and the fullscreen viewer show the originals, and not on a p
 Every other view of a photo loads
 `/images/compressed/<path>?width=<w>&quality=<q>`, which transcodes to WebP and
 caches the result under `public/cache/`, with filenames like
-`gallery_photo_w2400_q90_l1.webp`. The filesystem watcher prunes cache files when
+`gallery_photo_w2400_q90_l1.webp`. The `_` after `gallery` stands for the folder
+boundary. A `_` in the name of a photo or folder is written `%5F`, and a `%` is written
+`%25`, so `city/a_b.jpg` and `city/a/b.jpg` have separate files. A path of more than
+about 220 bytes, counted that way, is too long for a file name, so its sizes aren't
+cached and are made for each request. The filesystem watcher prunes cache files when
 their source image changes or is deleted. Each cache file is given its source's
 modification time, and is made again whenever the two differ, so a photo replaced by
 an older file still gets new sizes when the watcher misses the change. The cache
 directory therefore needs a filesystem that keeps modification times to the second or
 finer. On FAT, which keeps them to two seconds, every request would make its size
 again.
+
+Servers before this naming left `_` and `%` as they were, so an old file for
+`city/a_b.jpg` has the name that now belongs to `city/a/b.jpg`, and one for
+`city/a%5Fb.jpg` the name for `city/a_b.jpg` (likewise `%25` beside `%`). If you have two
+such photos with the same modification time, one shows the other's picture. `touch` both
+after upgrading: their sizes are made again, and since the time is part of their
+addresses, browsers and a CDN fetch the right pictures too.
 
 On startup the server removes entries whose photo is gone, and entries nobody has read
 for 30 days (or, on a volume mounted `noatime`, which doesn't record reads, entries
