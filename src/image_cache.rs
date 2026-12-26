@@ -56,16 +56,11 @@ impl CacheEntry {
             &SOURCE_EXTENSIONS,
         )?;
 
-        // Cache filename without timestamp - makes cache persistent. The `_l1`
-        // suffix is an encoder-version tag: it changed when we switched from
-        // the `image` crate's lossless WebP encoder to libwebp lossy. Bumping
-        // this string invalidates older cache entries automatically (they
-        // don't match the new name; the orphan sweep removes them in time).
+        // Cache filename without timestamp - makes cache persistent.
         let cache_filename = format!(
-            "{}_w{}_q{}_l1.webp",
+            "{}{}",
             path_without_ext.replace(['/', '\\'], "_"),
-            width,
-            quality
+            cache_file_ending(width, quality)
         );
 
         Some(Self {
@@ -74,6 +69,15 @@ impl CacheEntry {
             cache_path: PathBuf::from(cache_dir).join(&cache_filename),
         })
     }
+}
+
+/// How the name of a cache file of this size ends, after the photo's path.
+///
+/// `_l1` is an encoder-version tag, for the lossy libwebp encoder. Bumping it
+/// invalidates older cache entries: they don't match the new name, and
+/// [`cleanup_cache`] removes them once they have gone unread for long enough.
+fn cache_file_ending(width: u32, quality: u8) -> String {
+    format!("_w{width}_q{quality}_l1.webp")
 }
 
 /// How long a file has to be left alone before the server trusts it to be whole.
@@ -205,6 +209,11 @@ pub fn process_and_cache_image(
         });
     }
 
+    make_size(&entry, cache_dir, width, quality)
+}
+
+/// Make one size of an image, whatever the cache holds, and save it there.
+fn make_size(entry: &CacheEntry, cache_dir: &str, width: u32, quality: u8) -> Option<Webp> {
     // Process the image
     let data = process_image(&entry.source, width, quality)?;
 
@@ -337,7 +346,21 @@ pub(crate) fn extension_spelling_rank(ext: &str) -> u8 {
     }
 }
 
-/// The cached WebP at `cache_path`, if it was made from the source as it is now.
+/// The cached WebP at `cache_path`, if it was made from the source as it is now (see
+/// [`open_if_fresh`]).
+fn try_use_cached_image(source_modified: Option<SystemTime>, cache_path: &Path) -> Option<Vec<u8>> {
+    use std::io::Read;
+
+    // The check and the read go through one open file, so a file renamed into place
+    // between the two can't be read under the other's check.
+    let mut file = open_if_fresh(source_modified, cache_path)?;
+    let mut data = Vec::new();
+    file.read_to_end(&mut data).ok()?;
+    Some(data)
+}
+
+/// The cache file at `cache_path`, opened, if it was made from the source as it is now.
+/// Only its metadata is read.
 ///
 /// [`save_to_cache`] gives each cache file its source's modification time, so the
 /// file is fresh only while the two match. A source replaced by a newer file or by an
@@ -348,12 +371,8 @@ pub(crate) fn extension_spelling_rank(ext: &str) -> u8 {
 /// the version in that address does, so a cache directory that keeps coarser times
 /// than the photos still matches, as long as it keeps them to the second. An empty
 /// file never counts.
-fn try_use_cached_image(source_modified: Option<SystemTime>, cache_path: &Path) -> Option<Vec<u8>> {
-    use std::io::Read;
-
-    // The check and the read go through one open file, so a file renamed into place
-    // between the two can't be read under the other's check.
-    let mut file = std::fs::File::open(cache_path).ok()?;
+fn open_if_fresh(source_modified: Option<SystemTime>, cache_path: &Path) -> Option<std::fs::File> {
+    let file = std::fs::File::open(cache_path).ok()?;
     let metadata = file.metadata().ok()?;
     if metadata.len() == 0 {
         return None;
@@ -367,9 +386,7 @@ fn try_use_cached_image(source_modified: Option<SystemTime>, cache_path: &Path) 
         }
     }
 
-    let mut data = Vec::new();
-    file.read_to_end(&mut data).ok()?;
-    Some(data)
+    Some(file)
 }
 
 /// `time` in whole seconds since 1970, or `None` before then.
@@ -786,7 +803,8 @@ fn is_temporary_file(filename: &str) -> bool {
 }
 
 /// Clean up orphaned cache files that no longer have corresponding source images
-/// Also removes old cache files that haven't been accessed in a while
+/// Also removes old cache files that haven't been accessed in a while, except the
+/// default size, which [`prewarm_cache`] makes for every photo
 pub fn cleanup_cache(images_dir: &str, cache_dir: &str) {
     use std::fs;
     use std::time::{Duration, SystemTime};
@@ -811,6 +829,9 @@ pub fn cleanup_cache(images_dir: &str, cache_dir: &str) {
     // Cache files not accessed in 30 days will be removed
     let max_age = Duration::from_hours(720); // 30 days
     let now = SystemTime::now();
+    let default_ending = crate::image_params::ImageParams::get_valid_presets()
+        .first()
+        .map(|&(width, quality)| cache_file_ending(width, quality));
 
     let cache_entries = match fs::read_dir(cache_path) {
         Ok(entries) => entries,
@@ -864,6 +885,17 @@ pub fn cleanup_cache(images_dir: &str, cache_dir: &str) {
                     error_count += 1;
                 }
             }
+            continue;
+        }
+
+        // The pre-warm would only make this file again, or, while its photo is out of
+        // sight, couldn't. If the photo is gone, the orphan check above removes the
+        // file once the walk can see everything, which on a site with no gallery but
+        // home is never: that always looks like a share that is down.
+        if default_ending
+            .as_deref()
+            .is_some_and(|ending| filename.ends_with(ending))
+        {
             continue;
         }
 
@@ -1077,6 +1109,18 @@ fn remove_if_unread_for(
     }
 }
 
+/// Make one size of an image unless the cache holds a fresh one. Returns whether the
+/// size could be had. For a source still being written it is made but not cached.
+///
+/// Unlike [`process_and_cache_image`] this doesn't read a fresh file. Doing that for
+/// every photo would read much of the cache on each start, perhaps over a network.
+fn prewarm_size(images_dir: &str, cache_dir: &str, path: &str, width: u32, quality: u8) -> bool {
+    CacheEntry::find(images_dir, cache_dir, path, width, quality).is_some_and(|entry| {
+        open_if_fresh(entry.source_modified, &entry.cache_path).is_some()
+            || make_size(&entry, cache_dir, width, quality).is_some()
+    })
+}
+
 /// Pre-generate cache images for all existing photos
 pub fn prewarm_cache(images_dir: &str, cache_dir: &str) {
     use crate::image_params::ImageParams;
@@ -1095,9 +1139,9 @@ pub fn prewarm_cache(images_dir: &str, cache_dir: &str) {
 
     log!("Prewarming cache with default preset: {width}px @ quality {quality}");
 
-    // Recursively find all image files
-    let image_paths = collect_image_paths(images_dir);
-    log!("Found {} images to process", image_paths.len());
+    // One file per photo: its other formats share the main file's sizes
+    let image_paths = crate::gallery::main_files(Path::new(images_dir));
+    log!("Found {} photos to process", image_paths.len());
 
     // Prewarm across a bounded worker pool. Each transcode is CPU- and
     // memory-heavy (see `transcode_limit`: about 1.5 GB at its peak for the largest
@@ -1105,10 +1149,9 @@ pub fn prewarm_cache(images_dir: &str, cache_dir: &str) {
     // several times its picture while it decodes; see `MAX_DECODED_BYTES` and
     // `MAX_JXL_WORKING_BYTES`), so cap parallelism at min(4, cores): fast startup on
     // multi-core boxes without a memory spike on large galleries. Workers pull from a
-    // shared index, so uneven per-image cost stays balanced. Two images can share a
-    // cache file (`sunset.jpg` and `sunset.webp`, or `sunset.JPG`), and requests can
-    // be making the same file meanwhile; `save_to_cache` renames each finished file
-    // into place, so that is safe.
+    // shared index, so uneven per-image cost stays balanced. Requests can be making
+    // the same file meanwhile; `save_to_cache` renames each finished file into place,
+    // so that is safe.
     let workers = transcode_limit();
 
     let next = AtomicUsize::new(0);
@@ -1123,9 +1166,7 @@ pub fn prewarm_cache(images_dir: &str, cache_dir: &str) {
                     let Some(image_path) = image_paths.get(idx) else {
                         break;
                     };
-                    if process_and_cache_image(images_dir, cache_dir, image_path, width, quality)
-                        .is_some()
-                    {
+                    if prewarm_size(images_dir, cache_dir, image_path, width, quality) {
                         processed.fetch_add(1, Ordering::Relaxed);
                     } else {
                         errors.fetch_add(1, Ordering::Relaxed);
@@ -1136,41 +1177,10 @@ pub fn prewarm_cache(images_dir: &str, cache_dir: &str) {
     });
 
     log!(
-        "Cache prewarming complete: processed {} images, {} errors",
+        "Cache prewarming complete: processed {} photos, {} errors",
         processed.load(Ordering::Relaxed),
         errors.load(Ordering::Relaxed)
     );
-}
-
-/// Recursively collect all image file paths
-fn collect_image_paths(images_dir: &str) -> Vec<String> {
-    let mut paths = Vec::new();
-    collect_image_paths_recursive(std::path::Path::new(images_dir), images_dir, &mut paths);
-    paths
-}
-
-/// Recursively collect all image file paths (helper function)
-fn collect_image_paths_recursive(dir: &std::path::Path, base: &str, paths: &mut Vec<String>) {
-    use std::fs;
-
-    if let Ok(entries) = fs::read_dir(dir) {
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.is_dir() {
-                collect_image_paths_recursive(&path, base, paths);
-            } else if let Some(extension) = path.extension() {
-                let ext = extension.to_string_lossy().to_lowercase();
-                // Support all formats
-                if matches!(
-                    ext.as_ref(),
-                    "jxl" | "avif" | "jpg" | "jpeg" | "webp" | "png" | "gif"
-                ) && let Ok(relative) = path.strip_prefix(base)
-                {
-                    paths.push(relative.to_string_lossy().to_string());
-                }
-            }
-        }
-    }
 }
 
 #[cfg(test)]
@@ -2074,6 +2084,7 @@ pub(crate) mod tests {
     // When the walk can't see everything, only the orphans are in doubt. A crash's
     // leftover, and a file nobody has asked for in 30 days, go as usual.
     #[test]
+    #[serial] // reads IMAGE_PRESETS, which other tests set
     fn cleanup_cache_still_removes_leftovers_and_old_files_when_the_walk_fails() {
         let dir = TempDir::new().unwrap();
         let images = dir.path().join("images");
@@ -2100,14 +2111,116 @@ pub(crate) mod tests {
         for file in [&leftover, &old] {
             fs::write(file, b"webp").unwrap();
         }
+        last_read_31_days_ago(&old);
+        (leftover, old)
+    }
+
+    fn last_read_31_days_ago(file: &Path) {
         let month_ago = SystemTime::now() - Duration::from_hours(31 * 24);
         fs::File::options()
             .write(true)
-            .open(&old)
+            .open(file)
             .unwrap()
             .set_times(fs::FileTimes::new().set_accessed(month_ago))
             .unwrap();
-        (leftover, old)
+    }
+
+    // The default size is what the pre-warm makes: removed for its age, it would be
+    // made again at once. The pre-warm mustn't read it either, only check its time.
+    #[test]
+    #[serial] // sets IMAGE_PRESETS and reads GALLERY_PATH, which other tests set
+    fn a_fresh_default_size_is_neither_removed_for_its_age_nor_made_again_nor_read() {
+        unsafe { std::env::remove_var("GALLERY_PATH") };
+        let _presets = EnvVarGuard::set("IMAGE_PRESETS", "2400,90;4000,90");
+        let dir = TempDir::new().unwrap();
+        let images = dir.path().join("images");
+        let cache = dir.path().join("cache");
+        fs::create_dir_all(&cache).unwrap();
+        let photo = images.join("nature/mt._baker/mt._baker.jpg");
+        write_image(&photo);
+        let photo_time = fs::metadata(&photo).unwrap().modified().unwrap();
+        let [current, larger, older_encoder, orphan] = [
+            "nature_mt._baker_mt._baker_w2400_q90_l1.webp",
+            "nature_mt._baker_mt._baker_w4000_q90_l1.webp",
+            "nature_mt._baker_mt._baker_w2400_q90_l0.webp",
+            "nature_gone_w2400_q90_l1.webp",
+        ]
+        .map(|name| {
+            let path = cache.join(name);
+            fs::write(&path, b"made before").unwrap();
+            let file = fs::File::options().write(true).open(&path).unwrap();
+            file.set_modified(photo_time).unwrap();
+            last_read_31_days_ago(&path);
+            path
+        });
+        let last_read = || fs::metadata(&current).unwrap().accessed().unwrap();
+        let before = last_read();
+
+        cleanup_cache(images.to_str().unwrap(), cache.to_str().unwrap());
+        assert!(current.exists(), "the default size was removed for its age");
+        prewarm_cache(images.to_str().unwrap(), cache.to_str().unwrap());
+
+        // A read shows only where the file system keeps access times (not `noatime`).
+        assert_eq!(last_read(), before, "the pre-warm read or remade the file");
+        assert_eq!(fs::read(&current).unwrap(), b"made before");
+        for file in [larger, older_encoder, orphan] {
+            assert!(!file.exists(), "{} was kept", file.display());
+        }
+    }
+
+    // While the share is down its photos' default sizes can't be made again. Once it
+    // is back, the files of photos that really are gone go.
+    #[test]
+    #[serial] // sets IMAGE_PRESETS and reads GALLERY_PATH, which other tests set
+    fn an_old_default_size_stays_while_its_photo_may_only_be_out_of_sight() {
+        unsafe { std::env::remove_var("GALLERY_PATH") };
+        let _presets = EnvVarGuard::set("IMAGE_PRESETS", "2400,90;4000,90");
+        let dir = TempDir::new().unwrap();
+        let images = dir.path().join("images");
+        let cache = dir.path().join("cache");
+        fs::create_dir_all(&cache).unwrap();
+        write_jpeg(&images.join("home/sunset.jpg"), STUB);
+        let hidden = cache.join("nature_bird_w2400_q90_l1.webp");
+        fs::write(&hidden, b"webp").unwrap();
+        last_read_31_days_ago(&hidden);
+        let cleanup = || cleanup_cache(images.to_str().unwrap(), cache.to_str().unwrap());
+
+        cleanup();
+        assert!(hidden.exists(), "removed while only home is there");
+
+        // Another gallery is there, but one can't be read.
+        write_jpeg(&images.join("travel/pic.jpg"), STUB);
+        let unreadable = images.join("nature");
+        std::os::unix::fs::symlink("nature", &unreadable).unwrap();
+        cleanup();
+        assert!(hidden.exists(), "removed while a gallery can't be read");
+
+        fs::remove_file(&unreadable).unwrap();
+        cleanup();
+        assert!(!hidden.exists(), "kept though its photo is gone");
+    }
+
+    #[test]
+    #[serial] // sets IMAGE_PRESETS, which other tests read
+    fn the_prewarm_makes_an_empty_or_outdated_default_size_again() {
+        let _presets = EnvVarGuard::set("IMAGE_PRESETS", "2400,90;4000,90");
+        let (_dir, images, cache) = one_picture(8, 4, 1_731_652_400);
+        let path = cache_file(&cache);
+        let prewarmed_size = || {
+            prewarm_cache(&images, &cache);
+            let picture = image::load_from_memory(&fs::read(&path).unwrap()).unwrap();
+            (picture.width(), picture.height())
+        };
+        assert_eq!(prewarmed_size(), (8, 4));
+
+        fs::write(&path, b"").unwrap();
+        let file = fs::File::options().write(true).open(&path).unwrap();
+        file.set_modified(source_time()).unwrap();
+        assert_eq!(prewarmed_size(), (8, 4), "empty, with the photo's time");
+
+        // An older photo in its place: the cache file is out of date though it is newer.
+        replace_picture(Path::new(&images), 6, 6, 1_731_652_000);
+        assert_eq!(prewarmed_size(), (6, 6));
     }
 
     // A link to nothing hides nothing, so it doesn't stop the cleanup, whether its

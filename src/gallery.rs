@@ -241,24 +241,25 @@ pub fn strip_leading_number_and_dash(filename: &str) -> String {
     LEADING_NUMBER_DASH.replace(filename, "").into_owned()
 }
 
-/// Count images recursively in a directory
+/// The main file of each photo under `dir`, as a path relative to it: one per photo,
+/// however many formats it comes in, grouped and chosen as the galleries do.
+pub(crate) fn main_files(dir: &Path) -> Vec<String> {
+    let mut groups = HashMap::new();
+    collect_image_files(dir, dir, &mut groups);
+    groups
+        .into_values()
+        .filter_map(|variants| {
+            variants
+                .into_iter()
+                .min_by(|a, b| variant_order(&a.0, &a.1).cmp(&variant_order(&b.0, &b.1)))
+        })
+        .map(|(relative_path, _, _)| relative_path)
+        .collect()
+}
+
+/// Count photos recursively in a directory
 pub fn count_images_recursive(dir: &Path, count: &mut usize) {
-    if let Ok(entries) = fs::read_dir(dir) {
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.is_dir() {
-                count_images_recursive(&path, count);
-            } else if let Some(extension) = path.extension() {
-                let ext = extension.to_string_lossy().to_lowercase();
-                if matches!(
-                    ext.as_ref(),
-                    "jpg" | "jpeg" | "png" | "webp" | "gif" | "jxl" | "avif"
-                ) {
-                    *count += 1;
-                }
-            }
-        }
-    }
+    *count += main_files(dir).len();
 }
 
 /// Find all images recursively in a directory for display on home page
@@ -1368,6 +1369,55 @@ mod tests {
 
         // Cleanup
         fs::remove_dir_all(&temp_dir).ok();
+    }
+
+    #[test]
+    fn the_count_and_the_prewarm_take_one_file_for_each_photo_a_gallery_shows() {
+        let root = tempfile::tempdir().unwrap();
+        let gallery = root.path().join("g");
+        fs::create_dir_all(gallery.join("sub")).unwrap();
+        for name in [
+            "pic.JPG",
+            "pic.Jpg",
+            "pic.webp",
+            "pic.jpg.JPG",
+            "sub/pic.png",
+            "both.avif",
+            "both.png",
+            "mt._baker.jpg",
+            "mt._rainier.jpg",
+            "gallery.toml",
+        ] {
+            fs::write(gallery.join(name), b"").unwrap();
+        }
+
+        let mut photos = Vec::new();
+        find_images_for_gallery(&gallery, root.path(), &mut photos);
+        let mut shown: Vec<String> = photos
+            .into_iter()
+            .map(|photo| match photo.subfolder {
+                Some(folder) => format!("{folder}/{}", photo.filename),
+                None => photo.filename,
+            })
+            .collect();
+        shown.sort();
+        let mut prewarmed = main_files(root.path());
+        prewarmed.sort();
+        let mut count = 0;
+        count_images_recursive(&gallery, &mut count);
+
+        assert_eq!(
+            shown,
+            [
+                "g/both.avif",
+                "g/mt._baker.jpg",
+                "g/mt._rainier.jpg",
+                "g/pic.JPG",
+                "g/sub/pic.png",
+            ]
+        );
+        assert_eq!(prewarmed, shown);
+        assert_eq!(count, shown.len());
     }
 
     #[test]

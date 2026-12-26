@@ -99,14 +99,24 @@ Only the photo page and the fullscreen viewer show the originals, and not on a p
 Every other view of a photo loads
 `/images/compressed/<path>?width=<w>&quality=<q>`, which transcodes to WebP and
 caches the result under `public/cache/`, with filenames like
-`gallery_photo_w2400_q90_l1.webp`. On startup the server pre-warms the cache and
-removes orphaned entries, and the filesystem watcher prunes cache files when their
-source image changes or is deleted. Each cache file is given its source's
+`gallery_photo_w2400_q90_l1.webp`. The filesystem watcher prunes cache files when
+their source image changes or is deleted. Each cache file is given its source's
 modification time, and is made again whenever the two differ, so a photo replaced by
 an older file still gets new sizes when the watcher misses the change. The cache
 directory therefore needs a filesystem that keeps modification times to the second or
 finer. On FAT, which keeps them to two seconds, every request would make its size
 again.
+
+On startup the server removes entries whose photo is gone, and entries nobody has read
+for 30 days (or, on a volume mounted `noatime`, which doesn't record reads, entries
+made 30 days ago). Then it pre-warms the cache: it makes one size of each photo, the
+first preset, unless the cache has one that is up to date. That size is never removed
+for its age; the others are.
+
+No entry is removed for a missing photo while a folder can't be read, or while there is
+no gallery but home, since that is what a network share that is down looks like. So on
+a site whose only gallery is home, a deleted photo's pre-warmed size stays in the cache
+if the watcher misses the deletion.
 
 A photo changed in the last 10 seconds may still be being written, and a half-written
 JPEG still decodes. Until it has been left alone that long, its sizes are made for each
