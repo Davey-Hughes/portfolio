@@ -28,6 +28,8 @@ impl ImageParams {
                         parts[0].trim().parse::<u32>(),
                         parts[1].trim().parse::<u8>(),
                     )
+                    && (1..=crate::image_cache::WEBP_MAX_SIDE).contains(&width)
+                    && quality <= 100
                 {
                     presets.push((width, quality));
                 }
@@ -224,7 +226,12 @@ mod tests {
     #[test]
     #[serial]
     fn test_env_override_partial_invalid() {
-        unsafe { std::env::set_var("IMAGE_PRESETS", "800,70;invalid;1600,90") };
+        unsafe {
+            std::env::set_var(
+                "IMAGE_PRESETS",
+                "800,70;invalid;0,90;2000,101;16384,90;1600,90",
+            );
+        };
         let presets = ImageParams::get_valid_presets();
         unsafe { std::env::remove_var("IMAGE_PRESETS") };
 

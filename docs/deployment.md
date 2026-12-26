@@ -95,7 +95,8 @@ the next restart.
 
 ## Image cache & compressed endpoint
 
-Thumbnails and the viewer never get the originals. They load
+Only the photo page and the fullscreen viewer show the originals, and not on a phone.
+Every other view of a photo loads
 `/images/compressed/<path>?width=<w>&quality=<q>`, which transcodes to WebP and
 caches the result under `public/cache/`, with filenames like
 `gallery_photo_w2400_q90_l1.webp`. On startup the server pre-warms the cache and
@@ -117,11 +118,12 @@ clock is ahead would be, is trusted at once, since waiting for it could take day
 
 Transcoding doesn't block the rest of the site. The pre-warm runs on a thread of its
 own with at most four workers, fewer on a smaller host, and requests make at most as
-many sizes again at a time, each waiting its turn otherwise. A transcode takes about
-8 MB of memory per megapixel at its peak, about 2.2 GB for a 283-megapixel photo, and
-about 10–35 ms of CPU per megapixel, a few seconds for the largest. With eight running
-at once on the largest photos that is about 18 GB, so a small host could run out of
-memory.
+many sizes again at a time, each waiting its turn otherwise. A transcode of a
+283-megapixel 8-bit colour JPEG takes about 1.5 GB of memory at its peak, and smaller
+ones generally less. It takes about 10–35 ms of CPU per megapixel, a few
+seconds for the largest. With eight running at once on photos that size that is about
+12 GB, so a small host could run out of memory. A 16-bit RGBA PNG of 283 megapixels
+takes about 5.8 GB on its own.
 
 The first start of a server that dates its cache files this way makes every size
 again, since files made by an older server don't carry their source's time. The
@@ -131,12 +133,21 @@ the site keeps answering meanwhile.
 
 The endpoint accepts only a fixed list of `(width, quality)` presets, and anything
 else gets a 400. The defaults are `2400×q90`, used for the grid `srcset` and for
-requests with no parameters, and `4000×q90`, used for the detail page and the
-fullscreen viewer. Override them with the `IMAGE_PRESETS` environment variable:
+requests with no parameters, and `4000×q90`, used for the photo page and the
+fullscreen viewer on a phone. Override them with the `IMAGE_PRESETS` environment variable:
 
 ```bash
 IMAGE_PRESETS="1200,80;2400,90;4000,90"
 ```
+
+A width can be 1 to 16,383, the most a WebP can have, and a quality 0 to 100. Any other
+pair is skipped, and with none left the defaults apply. The first pair serves requests
+with no parameters and is the size the pre-warm makes. The grid's `srcset` offers every
+width up to 2400, and the photo page and viewer use the widest up to 4000; when all are
+wider, each uses the narrowest. If a width is listed twice, the pages use the first.
+
+A photo narrower than the width isn't enlarged, and one that would come out more than
+16,383 pixels tall is made narrower instead, so that it fits in a WebP.
 
 The `public/cache/` directory is gitignored and safe to delete. It's regenerated
 on demand.

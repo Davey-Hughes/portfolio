@@ -85,11 +85,12 @@ fn load_photo_config(photo_path: &Path) -> PhotoConfig {
         .unwrap_or_default()
 }
 
-/// Widest preset eligible for the grid `srcset`. Anything larger (e.g. the
-/// 4000w detail preset) is reserved for the photo viewer and excluded here so
-/// big desktops don't pull multi-MB images for every thumbnail.
-#[cfg(feature = "ssr")]
-const SRCSET_MAX_WIDTH: u32 = 2400;
+/// Widest preset the grid offers. Anything larger (e.g. the 4000w detail preset) is
+/// left out so big desktops don't pull multi-MB images for every thumbnail.
+const GRID_MAX_WIDTH: u32 = 2400;
+
+/// Widest preset for the photo page and fullscreen viewer on a phone.
+const DETAIL_MAX_WIDTH: u32 = 4000;
 
 /// The compressed endpoint's address for `encoded_path` at one preset, with `version`.
 fn compressed_image_url(
@@ -104,61 +105,33 @@ fn compressed_image_url(
     )
 }
 
-/// Build a responsive srcset string for the compressed endpoint.
-/// Each preset becomes "url Ww", letting the browser pick by viewport+DPR.
-#[cfg(feature = "ssr")]
-fn build_compressed_srcset(encoded_path: &str, version: Option<u64>) -> String {
-    use crate::image_params::ImageParams;
-    let mut presets: Vec<_> = ImageParams::get_valid_presets()
-        .into_iter()
-        .filter(|(w, _)| *w <= SRCSET_MAX_WIDTH)
-        .collect();
-    // Sort ascending by width so the srcset reads small→large.
-    presets.sort_by_key(|(w, _)| *w);
+/// The configured presets at most `max_width` wide, narrowest first, or the narrowest
+/// alone when all are wider, so there is always an address the endpoint accepts. A
+/// width listed twice keeps its first quality: a srcset can't offer one width twice.
+fn presets_up_to(max_width: u32) -> Vec<(u32, u8)> {
+    let mut presets = crate::image_params::ImageParams::get_valid_presets();
+    presets.sort_by_key(|&(width, _)| width);
+    presets.dedup_by_key(|&mut (width, _)| width);
+    let fitting = presets.partition_point(|&(width, _)| width <= max_width);
+    presets.truncate(fitting.max(1));
     presets
+}
+
+/// The last of [`presets_up_to`], for an address that names a single size.
+fn widest_preset_up_to(max_width: u32) -> (u32, u8) {
+    *presets_up_to(max_width)
+        .last()
+        .expect("get_valid_presets falls back to the defaults, so it is never empty")
+}
+
+/// The grid's `srcset`: each preset becomes "url Ww", letting the browser pick by
+/// viewport and pixel density.
+fn compressed_srcset(encoded_path: &str, version: Option<u64>) -> String {
+    presets_up_to(GRID_MAX_WIDTH)
         .into_iter()
         .map(|(w, q)| format!("{} {w}w", compressed_image_url(encoded_path, w, q, version)))
         .collect::<Vec<_>>()
         .join(", ")
-}
-
-#[cfg(not(feature = "ssr"))]
-fn build_compressed_srcset(_encoded_path: &str, _version: Option<u64>) -> String {
-    String::new()
-}
-
-/// Get default image width and quality from environment variables
-/// Returns (width, quality) tuple with defaults of (2400, 90)
-fn get_default_image_params() -> (u32, u8) {
-    // Use 2400px at 90 quality for photo detail pages — the minimum width
-    // served, since anything smaller looked soft.
-    #[cfg(feature = "ssr")]
-    {
-        use crate::image_params::ImageParams;
-        let presets = ImageParams::get_valid_presets();
-        // Find the 2400px preset (the minimum served width), or fall back.
-        presets
-            .iter()
-            .find(|(w, _)| *w == 2400)
-            .copied()
-            .unwrap_or((2400, 90))
-    }
-
-    #[cfg(not(feature = "ssr"))]
-    {
-        // For client-side, use environment variables or default to 2400/90
-        let width = std::env::var("DEFAULT_IMAGE_WIDTH")
-            .ok()
-            .and_then(|s| s.parse::<u32>().ok())
-            .unwrap_or(2400);
-
-        let quality = std::env::var("DEFAULT_IMAGE_QUALITY")
-            .ok()
-            .and_then(|s| s.parse::<u8>().ok())
-            .unwrap_or(90);
-
-        (width, quality)
-    }
 }
 
 /// Helper function to discover all gallery directories under [`crate::paths::images_root`]
@@ -422,7 +395,8 @@ struct PhotoAddresses {
 fn photo_addresses(variants: &[ImageFile]) -> PhotoAddresses {
     let (primary_path, _, primary_version) = &variants[0];
     let compressed_version = variants.iter().filter_map(|(_, _, version)| *version).max();
-    let (width, quality) = get_default_image_params();
+    let (width, quality) = widest_preset_up_to(GRID_MAX_WIDTH);
+    let (detail_width, detail_quality) = widest_preset_up_to(DETAIL_MAX_WIDTH);
 
     // Alternative sources: the other formats, compressed and original
     let mut sources = Vec::new();
@@ -445,8 +419,13 @@ fn photo_addresses(variants: &[ImageFile]) -> PhotoAddresses {
     PhotoAddresses {
         url: compressed_image_url(&encoded_path, width, quality, compressed_version),
         original_url: with_version(format!("/images/{encoded_path}"), *primary_version),
-        detail_url: compressed_image_url(&encoded_path, 4000, 90, compressed_version),
-        srcset: build_compressed_srcset(&encoded_path, compressed_version),
+        detail_url: compressed_image_url(
+            &encoded_path,
+            detail_width,
+            detail_quality,
+            compressed_version,
+        ),
+        srcset: compressed_srcset(&encoded_path, compressed_version),
         sources,
         original_sources,
     }
@@ -1346,110 +1325,6 @@ mod tests {
     }
 
     #[test]
-    #[serial]
-    fn test_get_default_image_params_defaults() {
-        // Ensure env vars are not set
-        unsafe { std::env::remove_var("DEFAULT_IMAGE_WIDTH") };
-        unsafe { std::env::remove_var("DEFAULT_IMAGE_QUALITY") };
-        // Also ensure IMAGE_PRESETS doesn't override
-        unsafe { std::env::remove_var("IMAGE_PRESETS") };
-
-        let (width, quality) = get_default_image_params();
-        // Should use 2400px at 90 quality (the default)
-        assert_eq!(width, 2400);
-        assert_eq!(quality, 90);
-    }
-
-    #[test]
-    #[serial]
-    fn test_get_default_image_params_custom_width() {
-        unsafe { std::env::set_var("DEFAULT_IMAGE_WIDTH", "1200") };
-        unsafe { std::env::remove_var("DEFAULT_IMAGE_QUALITY") };
-
-        let (width, quality) = get_default_image_params();
-
-        unsafe { std::env::remove_var("DEFAULT_IMAGE_WIDTH") };
-
-        // On SSR builds, env vars don't affect get_default_image_params (it uses presets)
-        // On client builds, env vars override defaults
-        #[cfg(feature = "ssr")]
-        {
-            assert_eq!(width, 2400);
-            assert_eq!(quality, 90);
-        }
-        #[cfg(not(feature = "ssr"))]
-        {
-            assert_eq!(width, 1200);
-            assert_eq!(quality, 90);
-        }
-    }
-
-    #[test]
-    #[serial]
-    fn test_get_default_image_params_custom_quality() {
-        unsafe { std::env::remove_var("DEFAULT_IMAGE_WIDTH") };
-        unsafe { std::env::set_var("DEFAULT_IMAGE_QUALITY", "90") };
-
-        let (width, quality) = get_default_image_params();
-
-        unsafe { std::env::remove_var("DEFAULT_IMAGE_QUALITY") };
-
-        // On SSR builds, env vars don't affect get_default_image_params (it uses presets)
-        // On client builds, env vars override defaults
-        #[cfg(feature = "ssr")]
-        {
-            assert_eq!(width, 2400);
-            assert_eq!(quality, 90);
-        }
-        #[cfg(not(feature = "ssr"))]
-        {
-            assert_eq!(width, 2400);
-            assert_eq!(quality, 90);
-        }
-    }
-
-    #[test]
-    #[serial]
-    fn test_get_default_image_params_both_custom() {
-        unsafe { std::env::set_var("DEFAULT_IMAGE_WIDTH", "1200") };
-        unsafe { std::env::set_var("DEFAULT_IMAGE_QUALITY", "85") };
-
-        let (width, quality) = get_default_image_params();
-
-        unsafe { std::env::remove_var("DEFAULT_IMAGE_WIDTH") };
-        unsafe { std::env::remove_var("DEFAULT_IMAGE_QUALITY") };
-
-        // On SSR builds, env vars don't affect get_default_image_params (it uses presets)
-        // On client builds, env vars override defaults
-        #[cfg(feature = "ssr")]
-        {
-            assert_eq!(width, 2400);
-            assert_eq!(quality, 90);
-        }
-        #[cfg(not(feature = "ssr"))]
-        {
-            assert_eq!(width, 1200);
-            assert_eq!(quality, 85);
-        }
-    }
-
-    #[test]
-    #[serial]
-    fn test_get_default_image_params_invalid_values() {
-        unsafe { std::env::set_var("DEFAULT_IMAGE_WIDTH", "invalid") };
-        unsafe { std::env::set_var("DEFAULT_IMAGE_QUALITY", "not_a_number") };
-
-        let (width, quality) = get_default_image_params();
-
-        unsafe { std::env::remove_var("DEFAULT_IMAGE_WIDTH") };
-        unsafe { std::env::remove_var("DEFAULT_IMAGE_QUALITY") };
-
-        // Should fall back to defaults
-        assert_eq!(width, 2400);
-        assert_eq!(quality, 90);
-    }
-
-    #[test]
     fn test_default_about_text() {
         let text = default_about_text();
         assert!(!text.is_empty(), "default about text should not be empty");
@@ -1929,6 +1804,42 @@ mod tests {
             "/images/compressed/nature/bird.jpg?width=800&quality=70&v=1731652400 800w, \
              /images/compressed/nature/bird.jpg?width=1600&quality=90&v=1731652400 1600w"
         );
+    }
+
+    /// The endpoint answers 400 to any other pair, which leaves a broken picture.
+    #[test]
+    #[serial]
+    fn every_compressed_address_names_a_configured_preset() {
+        let variants = [
+            ("g/p.jpg".to_string(), "jpg".to_string(), None),
+            ("g/p.png".to_string(), "png".to_string(), None),
+        ];
+        let url = |(w, q): (u32, u8)| format!("/images/compressed/g/p.jpg?width={w}&quality={q}");
+
+        for (configured, grid, detail) in [
+            // Neither default width, and one width twice.
+            (
+                "1600,82;800,70;1600,90;3200,88",
+                vec![(800, 70), (1600, 82)],
+                (3200, 88),
+            ),
+            // Nothing narrow enough for the grid, then nothing for the photo page either.
+            ("5200,90;4000,85;3000,80", vec![(3000, 80)], (4000, 85)),
+            ("8000,80;6000,75", vec![(6000, 75)], (6000, 75)),
+        ] {
+            let _presets = EnvVarGuard::set("IMAGE_PRESETS", configured);
+            let photo = photo_addresses(&variants);
+
+            let srcset: Vec<String> = grid
+                .iter()
+                .map(|&preset| format!("{} {}w", url(preset), preset.0))
+                .collect();
+            let widest = url(*grid.last().unwrap());
+            assert_eq!(photo.srcset, srcset.join(", "), "{configured}");
+            assert_eq!(photo.url, widest, "{configured}");
+            assert_eq!(photo.sources[0].url, widest.replace(".jpg", ".png"));
+            assert_eq!(photo.detail_url, url(detail), "{configured}");
+        }
     }
 
     #[test]

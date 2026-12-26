@@ -12,10 +12,10 @@ use std::time::SystemTime;
 
 /// How many images may be decoded and transcoded at once: the startup pre-warm's
 /// workers, and separately the compressed endpoint's requests, so twice this at worst.
-/// A transcode takes about 8 MB of memory per megapixel at its peak, about 2.2 GB for a
-/// 283-megapixel photo, and about 10–35 ms of CPU per megapixel, a few seconds for the
-/// largest. That is for an 8-bit JPEG: a 16-bit RGBA PNG of that size peaked at 4.7 GB,
-/// and a JPEG XL takes several times its picture while it decodes (see
+/// A transcode of a 283-megapixel 8-bit colour JPEG takes about 1.5 GB of memory at its
+/// peak, and smaller ones generally less. It takes about 10–35 ms of CPU per
+/// megapixel, a few seconds for the largest. A 16-bit RGBA PNG of 283 megapixels takes
+/// about 5.8 GB, and a JPEG XL takes several times its picture while it decodes (see
 /// `MAX_DECODED_BYTES` and `MAX_JXL_WORKING_BYTES`).
 pub fn transcode_limit() -> usize {
     std::thread::available_parallelism()
@@ -396,17 +396,39 @@ fn process_image(full_path: &Path, width: u32, quality: u8) -> Option<Vec<u8>> {
     };
 
     // Resize if needed (SIMD Lanczos3 via fast_image_resize)
-    let img = if img.width() > width {
-        resize_for_width(&img, width)
-    } else {
+    let size = (img.width(), img.height());
+    let img = if webp_size(size, width) == size {
         img
+    } else {
+        resize_for_width(&img, width)
     };
 
     // Convert to WebP
     convert_to_webp(&img, quality)
+        .inspect_err(|err| log!("Encoding {} failed: {err:?}", full_path.display()))
+        .ok()
 }
 
-/// Downscale `img` to `width` px wide (preserving aspect ratio) with
+/// The size of the WebP made from a `source` (width, height) for a requested `width`:
+/// that wide, or as wide as the source if it is narrower, with the height in proportion.
+/// A picture too tall for a WebP at that width is made narrower, to the tallest that fits.
+fn webp_size((sw, sh): (u32, u32), width: u32) -> (u32, u32) {
+    // Widened to u64 so the multiply cannot overflow.
+    let scaled = |side: u32, to: u32, from: u32| {
+        u32::try_from(u64::from(side) * u64::from(to) / u64::from(from).max(1))
+            .unwrap_or(u32::MAX)
+            .max(1)
+    };
+    let width = width.min(sw).min(WEBP_MAX_SIDE);
+    let height = scaled(sh, width, sw);
+    if height > WEBP_MAX_SIDE {
+        (scaled(sw, WEBP_MAX_SIDE, sh), WEBP_MAX_SIDE)
+    } else {
+        (width, height)
+    }
+}
+
+/// Downscale `img` to its [`webp_size`] for `width` with
 /// fast_image_resize's SIMD Lanczos3 — markedly faster than the `image` crate's
 /// scalar convolution on the full-res photos this server transcodes. Falls back
 /// to the `image` crate on the rare error path so serving never breaks.
@@ -414,29 +436,23 @@ fn process_image(full_path: &Path, width: u32, quality: u8) -> Option<Vec<u8>> {
 /// `#[doc(hidden)] pub` for `benches/image_pipeline.rs`; not part of the public API.
 #[doc(hidden)]
 pub fn resize_for_width(img: &image::DynamicImage, width: u32) -> image::DynamicImage {
-    use fast_image_resize::images::Image;
+    use fast_image_resize::images::{Image, ImageRef};
     use fast_image_resize::{FilterType, PixelType, ResizeAlg, ResizeOptions, Resizer};
 
     let (sw, sh) = (img.width(), img.height());
-    let dw = width;
-    // Widened to u64 so the multiply cannot overflow; the quotient is bounded by the
-    // source aspect ratio times `dw`, so the saturating narrowing is unreachable in
-    // practice and only there to keep the cast total.
-    let dh = u32::try_from(((u64::from(sh) * u64::from(dw)) / u64::from(sw).max(1)).max(1))
-        .unwrap_or(u32::MAX);
+    let (dw, dh) = webp_size((sw, sh), width);
 
-    // libwebp (and fir) work on packed RGB/RGBA8; convert once up front so both
-    // the resize and the later encode operate on the same layout.
     let has_alpha = img.color().has_alpha();
-    let (pixel_type, src_buf) = if has_alpha {
-        (PixelType::U8x4, img.to_rgba8().into_raw())
+    let pixel_type = if has_alpha {
+        PixelType::U8x4
     } else {
-        (PixelType::U8x3, img.to_rgb8().into_raw())
+        PixelType::U8x3
     };
+    let pixels = packed_pixels(img);
 
-    let fallback = || img.resize(width, u32::MAX, image::imageops::FilterType::Lanczos3);
+    let fallback = || img.resize_exact(dw, dh, image::imageops::FilterType::Lanczos3);
 
-    let Ok(src) = Image::from_vec_u8(sw, sh, src_buf, pixel_type) else {
+    let Ok(src) = ImageRef::new(sw, sh, &pixels, pixel_type) else {
         return fallback();
     };
     let mut dst = Image::new(dw, dh, pixel_type);
@@ -474,7 +490,7 @@ const MAX_PIXELS: u64 = 400_000_000;
 /// layout among the photos (there is a 16-bit RGBA PNG), so every format gets the same
 /// 400 MP. The largest photo takes 0.85 GB as an 8-bit RGB JPEG, and a GIF's canvas
 /// at most 1.6 GB, which leaves 1.6 GB for a frame that doesn't fill it. The resize
-/// that follows copies the picture once more, as 8-bit RGB or RGBA, outside this.
+/// that follows copies any other layout to 8-bit RGB or RGBA first, outside this.
 const MAX_DECODED_BYTES: u64 = MAX_PIXELS * 8;
 
 /// Pixels in all for a JPEG XL: 100 MP. jxl-oxide works in 32-bit floats and needs
@@ -649,6 +665,23 @@ fn settle(
     None
 }
 
+/// The most pixels a WebP can have on either side; libwebp refuses to encode more.
+pub(crate) const WEBP_MAX_SIDE: u32 = 16_383;
+
+/// The pixels of `img` as the resizer and libwebp take them, 8-bit RGBA if it has alpha
+/// and 8-bit RGB otherwise. Borrowed when it is already laid out so, as a decoded colour
+/// JPEG is: a copy of the largest photos takes another 0.85 GB.
+fn packed_pixels(img: &image::DynamicImage) -> std::borrow::Cow<'_, [u8]> {
+    use image::DynamicImage::{ImageRgb8, ImageRgba8};
+    use std::borrow::Cow;
+
+    match img {
+        ImageRgb8(_) | ImageRgba8(_) => Cow::Borrowed(img.as_bytes()),
+        _ if img.color().has_alpha() => Cow::Owned(img.to_rgba8().into_raw()),
+        _ => Cow::Owned(img.to_rgb8().into_raw()),
+    }
+}
+
 /// Convert an image to lossy WebP at the given quality (0-100). Uses
 /// libwebp via the `webp` crate because the `image` crate's built-in
 /// WebP encoder is lossless-only.
@@ -656,19 +689,25 @@ fn settle(
 /// `#[doc(hidden)] pub` so `benches/image_pipeline.rs` and
 /// `examples/alloc_profile.rs` can measure the encode step directly; not part
 /// of the public API.
+///
+/// # Errors
+///
+/// Whatever libwebp refuses the picture for: a side over [`WEBP_MAX_SIDE`], a quality
+/// over 100, or no memory left. `Encoder::encode` would panic instead, and in the
+/// pre-warm that ends the thread the rest of the startup work runs on.
 #[doc(hidden)]
-pub fn convert_to_webp(img: &image::DynamicImage, quality: u8) -> Option<Vec<u8>> {
-    // libwebp expects RGB or RGBA; convert to RGB8 for opaque images and
-    // RGBA8 only when there's an alpha channel.
+pub fn convert_to_webp(
+    img: &image::DynamicImage,
+    quality: u8,
+) -> Result<Vec<u8>, webp::WebPEncodingError> {
+    let pixels = packed_pixels(img);
     let encoder = if img.color().has_alpha() {
-        let rgba = img.to_rgba8();
-        webp::Encoder::from_rgba(rgba.as_raw(), rgba.width(), rgba.height())
-            .encode(f32::from(quality))
+        webp::Encoder::from_rgba(&pixels, img.width(), img.height())
     } else {
-        let rgb = img.to_rgb8();
-        webp::Encoder::from_rgb(rgb.as_raw(), rgb.width(), rgb.height()).encode(f32::from(quality))
+        webp::Encoder::from_rgb(&pixels, img.width(), img.height())
     };
-    Some(encoder.to_vec())
+    let webp = encoder.encode_simple(false, f32::from(quality))?;
+    Ok(webp.to_vec())
 }
 
 /// Save processed image data to cache, with `source_modified`, the source's
@@ -1061,8 +1100,8 @@ pub fn prewarm_cache(images_dir: &str, cache_dir: &str) {
     log!("Found {} images to process", image_paths.len());
 
     // Prewarm across a bounded worker pool. Each transcode is CPU- and
-    // memory-heavy (see `transcode_limit`: about 2.2 GB at its peak for the largest
-    // photos as 8-bit JPEGs, about 4.7 GB as a 16-bit RGBA PNG, and a JPEG XL takes
+    // memory-heavy (see `transcode_limit`: about 1.5 GB at its peak for the largest
+    // photos as 8-bit colour JPEGs, about 5.8 GB as a 16-bit RGBA PNG, and a JPEG XL takes
     // several times its picture while it decodes; see `MAX_DECODED_BYTES` and
     // `MAX_JXL_WORKING_BYTES`), so cap parallelism at min(4, cores): fast startup on
     // multi-core boxes without a memory spike on large galleries. Workers pull from a
@@ -1163,6 +1202,71 @@ pub(crate) mod tests {
     /// 2-byte file is enough for `path.exists()` checks; we never decode it
     /// in these tests.
     const STUB: &[u8] = b"\xff\xd8";
+
+    #[test]
+    fn webp_size_keeps_the_proportions_within_what_a_webp_can_have() {
+        for (source, width, expected) in [
+            // The largest photo, at both default widths.
+            ((13_021, 21_718), 2400, (2400, 4003)),
+            ((13_021, 21_718), 4000, (4000, 6671)),
+            // Never enlarged.
+            ((1200, 800), 2400, (1200, 800)),
+            // Too tall, whether or not the width has to change for the request.
+            ((4000, 30_000), 2400, (2184, 16_383)),
+            ((2000, 20_000), 2400, (1638, 16_383)),
+            // Too wide, and with a height that rounds down to nothing.
+            ((32_768, 1), 32_768, (16_383, 1)),
+        ] {
+            assert_eq!(webp_size(source, width), expected, "{source:?} at {width}");
+        }
+    }
+
+    #[test]
+    fn a_picture_too_tall_for_webp_is_scaled_down_to_fit() {
+        let (_dir, images, cache) = one_picture(100, 20_000, 1_731_652_400);
+        assert_eq!(compressed_size(&images, &cache), (81, 16_383));
+    }
+
+    /// No preset has a quality of 101; it stands in for any error from libwebp.
+    #[test]
+    fn a_picture_libwebp_refuses_is_a_failure_that_caches_nothing() {
+        let (_dir, images, cache) = one_picture(16, 12, 1_731_652_400);
+        assert!(process_and_cache_image(&images, &cache, "home/pic", 2400, 101).is_none());
+        assert!(!Path::new(&cache).exists());
+        // Nor is the source written off: the next request tries again.
+        assert_eq!(compressed_size(&images, &cache), (16, 12));
+    }
+
+    #[test]
+    fn only_a_layout_libwebp_cannot_read_is_copied_and_every_layout_encodes_the_same() {
+        use image::DynamicImage;
+
+        let rgba = DynamicImage::ImageRgba8(image::RgbaImage::from_fn(16, 12, |x, y| {
+            let (x, y) = (u8::try_from(x).unwrap(), u8::try_from(y).unwrap());
+            image::Rgba([x * 15, y * 20, 255 - x, (x ^ y) * 17])
+        }));
+        for (img, borrowed) in [
+            (DynamicImage::ImageRgb8(rgba.to_rgb8()), true),
+            (DynamicImage::ImageLuma8(rgba.to_luma8()), false),
+            (DynamicImage::ImageRgb16(rgba.to_rgb16()), false),
+            (DynamicImage::ImageLumaA16(rgba.to_luma_alpha16()), false),
+            (rgba, true),
+        ] {
+            let color = img.color();
+            let pixels = packed_pixels(&img);
+            assert_eq!(
+                matches!(pixels, std::borrow::Cow::Borrowed(_)),
+                borrowed,
+                "{color:?}"
+            );
+            let expected = if color.has_alpha() {
+                webp::Encoder::from_rgba(&img.to_rgba8(), 16, 12).encode(90.0)
+            } else {
+                webp::Encoder::from_rgb(&img.to_rgb8(), 16, 12).encode(90.0)
+            };
+            assert_eq!(convert_to_webp(&img, 90).unwrap(), expected.to_vec());
+        }
+    }
 
     #[test]
     fn resize_for_width_downscales_preserving_aspect_and_type() {

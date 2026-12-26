@@ -1,13 +1,13 @@
 //! Allocation profile for one image transcode.
 //!
 //! Timing benches (`cargo bench`) don't surface allocations, but the transcode
-//! decodes a full-res image, allocates a resized buffer, and re-buffers it as
-//! RGB/RGBA for libwebp — so allocations, not just cycles, are a lever. This
-//! installs dhat as the global allocator, runs one decode -> resize -> WebP
-//! encode over a deterministic in-memory source, and prints total allocations +
-//! bytes: a hard, re-runnable number to verify allocation-reduction work
-//! against. Also writes `dhat-heap.json` for the dhat viewer
-//! (<https://nnethercote.github.io/dh_view/dh_view.html>).
+//! decodes a full-res image and allocates a resized buffer to hand to libwebp,
+//! so allocations, not just cycles, are a lever. This installs dhat as the
+//! global allocator, runs one decode -> resize -> WebP encode over a
+//! deterministic in-memory source, and prints total allocations + bytes: a hard,
+//! re-runnable number to verify allocation-reduction work against. It counts
+//! what Rust allocates, not what libwebp does. Also writes `dhat-heap.json` for
+//! the dhat viewer (<https://nnethercote.github.io/dh_view/dh_view.html>).
 //!
 //! Run: `cargo run --release --example alloc_profile --features ssr`
 //!      `cargo run --release --example alloc_profile --features ssr 4000`  (custom width)
