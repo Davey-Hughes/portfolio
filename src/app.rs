@@ -191,6 +191,30 @@ pub fn App() -> impl IntoView {
     }
 }
 
+/// `slug` as one segment of a path. Slugs come from file and directory names, so they
+/// can hold the characters that would end the path or start an escape. The rest stay
+/// as they are: the browser escapes what it must, and a character such as `&` or `,`
+/// is allowed in a path, so escaping it would give the page a second address.
+fn path_segment(slug: &str) -> String {
+    slug.replace('%', "%25")
+        .replace('#', "%23")
+        .replace('?', "%3F")
+}
+
+/// The address of the gallery page for `slug`.
+fn gallery_href(slug: &str) -> String {
+    format!("/gallery/{}", path_segment(slug))
+}
+
+/// The address of `photo`'s own page, which [`PhotoParams::index_in`] resolves.
+fn photo_href(photo: &PhotoInfo) -> String {
+    format!(
+        "{}/{}",
+        gallery_href(&photo.gallery_name),
+        path_segment(&photo.slug)
+    )
+}
+
 // Helper component for gallery navigation links
 #[component]
 fn GalleryNavLinks() -> impl IntoView {
@@ -208,10 +232,7 @@ fn GalleryNavLinks() -> impl IntoView {
                             .map(|gallery| {
                                 view! {
                                     <li>
-                                        <A href=format!(
-                                            "/gallery/{}",
-                                            gallery.slug,
-                                        )>{gallery.name}</A>
+                                        <A href=gallery_href(&gallery.slug)>{gallery.name}</A>
                                     </li>
                                 }
                             })
@@ -387,8 +408,7 @@ fn MosaicPhotoGridItem(
     cell: crate::types::MosaicCell,
     #[prop(optional)] index: Option<usize>,
 ) -> impl IntoView {
-    let photo_slug = photo.slug.clone();
-    let photo_gallery = photo.gallery_name.clone();
+    let href = photo_href(&photo);
     let photo_url = photo.url.clone();
     let photo_srcset = photo.srcset.clone();
     let photo_title = photo.title.clone();
@@ -409,7 +429,7 @@ fn MosaicPhotoGridItem(
 
     view! {
         <a
-            href=format!("/gallery/{}/{}", photo_gallery, photo_slug)
+            href=href
             class="photo-hero-link mosaic-cell"
             style=grid_style
         >
@@ -439,14 +459,13 @@ fn MosaicPhotoGridItem(
 // Helper component for mobile single-column photo display
 #[component]
 fn MobilePhotoItem(photo: PhotoInfo) -> impl IntoView {
-    let photo_slug = photo.slug.clone();
-    let photo_gallery = photo.gallery_name.clone();
+    let href = photo_href(&photo);
     let photo_url = photo.url.clone();
     let photo_srcset = photo.srcset.clone();
     let photo_title = photo.title.clone();
 
     view! {
-        <a href=format!("/gallery/{}/{}", photo_gallery, photo_slug) class="photo-mobile-item">
+        <a href=href class="photo-mobile-item">
             <img
                 src=photo_url
                 srcset=photo_srcset
@@ -464,8 +483,7 @@ fn MobilePhotoItem(photo: PhotoInfo) -> impl IntoView {
 // Helper component for photo grid item
 #[component]
 fn PhotoGridItem(photo: PhotoInfo, #[prop(optional)] index: Option<usize>) -> impl IntoView {
-    let photo_slug = photo.slug.clone();
-    let photo_gallery = photo.gallery_name.clone();
+    let href = photo_href(&photo);
     let photo_url = photo.url.clone();
     let photo_srcset = photo.srcset.clone();
     let photo_title = photo.title.clone();
@@ -504,7 +522,7 @@ fn PhotoGridItem(photo: PhotoInfo, #[prop(optional)] index: Option<usize>) -> im
 
     view! {
         <a
-            href=format!("/gallery/{}/{}", photo_gallery, photo_slug)
+            href=href
             class=format!("photo-hero-link {}", orientation_class)
         >
             <div class="photo-hero-section">
@@ -873,6 +891,16 @@ struct PhotoParams {
     photo: String,
 }
 
+impl PhotoParams {
+    /// Where the photo at this address is in `photos`. The slug alone isn't enough:
+    /// two galleries can each hold a photo of the same name.
+    fn index_in(&self, photos: &[PhotoInfo]) -> Option<usize> {
+        photos
+            .iter()
+            .position(|p| p.gallery_name == self.gallery && p.slug == self.photo)
+    }
+}
+
 /// Strip surrounding quotes from a string
 fn strip_quotes(s: &str) -> String {
     s.trim_matches('"').to_string()
@@ -1098,6 +1126,7 @@ fn NotFound() -> impl IntoView {
 /// caption.
 #[component]
 fn NotFoundPhoto(photo: PhotoInfo) -> impl IntoView {
+    let href = photo_href(&photo);
     let class = if is_portrait(photo.width, photo.height) {
         "not-found-photo portrait"
     } else {
@@ -1112,7 +1141,7 @@ fn NotFoundPhoto(photo: PhotoInfo) -> impl IntoView {
     };
     view! {
         <figure class=class>
-            <a href=format!("/gallery/{}/{}", photo.gallery_name, photo.slug)>
+            <a href=href>
                 <img
                     src=photo.url
                     srcset=photo.srcset
@@ -1238,7 +1267,7 @@ fn PhotoNavigationButtons(
                 .map(|prev| {
                     view! {
                         <A
-                            href=format!("/gallery/{}/{}", prev.gallery_name, prev.slug)
+                            href=photo_href(&prev)
                             attr:class="nav-button nav-prev"
                         >
                             "← Previous"
@@ -1251,7 +1280,7 @@ fn PhotoNavigationButtons(
                 .map(|next| {
                     view! {
                         <A
-                            href=format!("/gallery/{}/{}", next.gallery_name, next.slug)
+                            href=photo_href(&next)
                             attr:class="nav-button nav-next"
                         >
                             "Next →"
@@ -1785,17 +1814,14 @@ fn PhotoDetailPage() -> impl IntoView {
                     .and_then(std::result::Result::ok)
                     .map(|all| all.photos),
                 params.get_untracked(),
-            ) && let Some((idx, _)) = photo_list
-                .iter()
-                .enumerate()
-                .find(|(_, p)| p.slug == current_params.photo)
+            ) && let Some(idx) = current_params.index_in(&photo_list)
             {
                 match key.as_str() {
                     "ArrowLeft" => {
                         if idx > 0
                             && let Some(prev) = photo_list.get(idx - 1)
                         {
-                            let url = format!("/gallery/{}/{}", prev.gallery_name, prev.slug);
+                            let url = photo_href(prev);
                             navigate(&url, leptos_router::NavigateOptions::default());
                         }
                     }
@@ -1803,7 +1829,7 @@ fn PhotoDetailPage() -> impl IntoView {
                         if idx < photo_list.len() - 1
                             && let Some(next) = photo_list.get(idx + 1)
                         {
-                            let url = format!("/gallery/{}/{}", next.gallery_name, next.slug);
+                            let url = photo_href(next);
                             navigate(&url, leptos_router::NavigateOptions::default());
                         }
                     }
@@ -1859,7 +1885,7 @@ fn PhotoDetailPage() -> impl IntoView {
             }
         }>
             {move || {
-                let Some(slug_val) = params.get().ok().map(|p| p.photo) else {
+                let Ok(current_params) = params.get() else {
                     return view! { <NotFound /> }.into_any();
                 };
                 let failed = || {
@@ -1879,11 +1905,7 @@ fn PhotoDetailPage() -> impl IntoView {
                     }
                     return failed();
                 };
-                let Some((idx, photo)) = photo_list
-                    .iter()
-                    .enumerate()
-                    .find(|(_, p)| p.slug == slug_val)
-                    .map(|(i, p)| (i, p.clone())) else {
+                let Some(idx) = current_params.index_in(&photo_list) else {
                     // While the images root looks unmounted, a photo missing from the
                     // list may only be out of sight. That is a failed load, not a 404.
                     if root_looks_unmounted {
@@ -1893,6 +1915,7 @@ fn PhotoDetailPage() -> impl IntoView {
                     }
                     return view! { <NotFound /> }.into_any();
                 };
+                let photo = photo_list[idx].clone();
                 let prev_photo = if idx > 0 { photo_list.get(idx - 1).cloned() } else { None };
                 let next_photo = if idx < photo_list.len() - 1 {
                     photo_list.get(idx + 1).cloned()
@@ -1912,7 +1935,7 @@ fn PhotoDetailPage() -> impl IntoView {
                 let back_link = if photo.gallery_name == "home" {
                     "/".to_string()
                 } else {
-                    format!("/gallery/{}", photo.gallery_name)
+                    gallery_href(&photo.gallery_name)
                 };
                 // The footer hides while this photo is on screen.
                 photos_shown.update(|n| *n += 1);
@@ -2995,6 +3018,69 @@ mod ssr_tests {
     async fn get(path: &str) -> (StatusCode, String) {
         let (status, _, body) = get_with_headers(path).await;
         (status, body)
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn a_photo_page_shows_the_photo_of_its_own_gallery() {
+        // Both galleries hold a photo.jpg.
+        let _site = Site::with_home_photo();
+        for gallery in ["home", "nature"] {
+            let (status, body) = get(&format!("/gallery/{gallery}/photo")).await;
+            assert_eq!(status, StatusCode::OK);
+            let src = format!(r#"src="/images/compressed/{gallery}/photo.jpg?"#);
+            assert!(body.contains(&src), "{gallery}: {body}");
+        }
+        let (status, _) = get("/gallery/nope/photo").await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn a_home_folder_inside_a_gallery_links_to_that_gallerys_photo() {
+        let site = Site::with_home_photo();
+        site.add_photo("Night Sky/picks");
+        let picks = site.dir.path().join("images/Night Sky/picks");
+        let _gallery_path = EnvVarGuard::set("GALLERY_PATH", picks);
+        let path = "/gallery/night-sky/photo";
+        let (_, body) = get("/").await;
+        assert!(body.contains(&format!(r#"href="{path}""#)), "{body}");
+        assert_eq!(get(path).await.0, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn a_home_folder_that_is_the_images_root_links_to_each_photos_gallery() {
+        let site = Site::with_home_photo();
+        let _gallery_path = EnvVarGuard::set("GALLERY_PATH", site.dir.path().join("images"));
+        let (_, body) = get("/").await;
+        for path in ["/gallery/home/photo", "/gallery/nature/photo"] {
+            assert!(
+                body.contains(&format!(r#"href="{path}""#)),
+                "{path}: {body}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn links_escape_only_what_would_break_the_address() {
+        let site = Site::with_home_photo();
+        let dir = site.dir.path().join("images/Roll #1");
+        std::fs::create_dir_all(&dir).unwrap();
+        image::RgbImage::new(4, 3)
+            .save(dir.join("50% mt._baker & co, why?.jpg"))
+            .unwrap();
+
+        let (status, body) = get("/gallery/roll-%231").await;
+        assert_eq!(status, StatusCode::OK);
+        let path = "/gallery/roll-%231/50%25-mt.-baker-&-co,-why%3F";
+        let href = format!(r#"href="{}""#, path.replace('&', "&amp;"));
+        assert!(body.contains(&href), "{body}");
+
+        let (status, body) = get(path).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(body.contains(r#"href="/gallery/roll-%231""#), "{body}");
     }
 
     // The stylesheet sizes the photo's box from these before the file arrives

@@ -475,7 +475,7 @@ pub async fn get_gallery_data_by_name(
         }
 
         // Only galleries that exist are cached; a missing one is looked up each time.
-        let Some(photos) = crate::gallery::load_gallery_photos(&gallery_name) else {
+        let Some((gallery_path, photos)) = crate::gallery::load_gallery(&gallery_name) else {
             // "No such gallery" becomes a 404, so be sure of it.
             if images_root_looks_unmounted() {
                 return Err(ServerFnError::new("the images root holds no galleries"));
@@ -489,7 +489,6 @@ pub async fn get_gallery_data_by_name(
             return Err(ServerFnError::new("the images root holds no galleries"));
         }
 
-        let gallery_path = crate::paths::images_root().join(&gallery_name);
         let config = crate::gallery::load_gallery_config(&gallery_path);
 
         let (data, ttl) = build_gallery_data(photos, config.as_ref());
@@ -1087,6 +1086,19 @@ mod tests {
             data.mosaic_layout.is_none(),
             "its gallery.toml says no mosaic"
         );
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn gallery_config_is_found_when_the_slug_differs_from_the_directory_name() {
+        let root = images_dir_with_gallery("Night Sky", "use_mosaic = true\n");
+        let _images_dir = EnvVarGuard::set("IMAGES_DIR", root.path());
+
+        // Cleared on both sides for the same reason as the home gallery test above.
+        invalidate_caches();
+        let data = block_on(get_gallery_data_by_name("night-sky".to_string()));
+        invalidate_caches();
+        assert!(data.unwrap().unwrap().mosaic_layout.is_some());
     }
 
     #[test]

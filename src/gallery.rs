@@ -2,7 +2,7 @@ use crate::types::{GalleryInfo, ImageSource, PhotoConfig, PhotoInfo};
 use regex::Regex;
 use std::collections::HashMap;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 static LEADING_NUMBER_DASH: std::sync::LazyLock<Regex> =
     std::sync::LazyLock::new(|| Regex::new(r"^[\d.]+\s*-\s*").expect("valid regex"));
@@ -229,6 +229,11 @@ fn canonical(path: &Path) -> PathBuf {
     })
 }
 
+/// The slug a gallery directory's name gives, as `/gallery/<slug>` has it.
+fn gallery_slug(dir_name: &str) -> String {
+    dir_name.to_lowercase().replace(' ', "-")
+}
+
 /// Every gallery directory under `images_root`: each subdirectory but `categories`.
 fn gallery_directories_in(images_root: &Path) -> Vec<String> {
     let mut gallery_dirs = Vec::new();
@@ -284,8 +289,18 @@ pub fn count_images_recursive(dir: &Path, count: &mut usize) {
 }
 
 /// Find all images recursively in a directory for display on home page
+///
+/// Each photo is listed under the gallery it sits in, since a photo page matches the
+/// gallery as well as the photo. That needn't be `home`: `GALLERY_PATH` can point
+/// inside another gallery, or at the images root itself.
 pub fn find_images_recursive(dir: &Path, gallery_root: &Path, photos: &mut Vec<PhotoInfo>) {
     find_images_recursive_with_gallery(dir, gallery_root, photos, "home");
+    for photo in photos {
+        let top = photo.subfolder.as_deref().map(Path::new);
+        if let Some(Component::Normal(gallery)) = top.and_then(|path| path.components().next()) {
+            photo.gallery_name = gallery_slug(&gallery.to_string_lossy());
+        }
+    }
 }
 
 /// Find all images recursively with explicit gallery name
@@ -541,7 +556,7 @@ pub fn find_images_for_gallery(dir: &Path, base_root: &Path, photos: &mut Vec<Ph
     // Extract gallery name from directory path (as slug format)
     let gallery_name = dir.file_name().map_or_else(
         || "unknown".to_string(),
-        |n| n.to_string_lossy().to_lowercase().replace(' ', "-"),
+        |n| gallery_slug(&n.to_string_lossy()),
     );
 
     find_images_recursive_with_gallery(dir, base_root, photos, &gallery_name);
@@ -1075,7 +1090,7 @@ pub fn load_galleries() -> Vec<GalleryInfo> {
             && let Some(dir_name) = path.file_name()
         {
             let name = dir_name.to_string_lossy().to_string();
-            let slug = name.to_lowercase().replace(' ', "-");
+            let slug = gallery_slug(&name);
 
             // Skip "home" since it's shown on the home page
             if slug == "home" {
@@ -1153,37 +1168,26 @@ pub fn load_home_photos() -> Vec<PhotoInfo> {
 
 /// Load photos from a specific gallery by name
 pub fn load_gallery_photos(gallery_name: &str) -> Option<Vec<PhotoInfo>> {
-    let gallery_roots = discover_gallery_directories();
-    let mut photos = Vec::new();
+    load_gallery(gallery_name).map(|(_, photos)| photos)
+}
+
+/// The directory and the photos of the gallery whose slug is `gallery_name`. The
+/// directory is there for its `gallery.toml`, since the slug can't be turned back into
+/// the directory's name.
+pub(crate) fn load_gallery(gallery_name: &str) -> Option<(PathBuf, Vec<PhotoInfo>)> {
     let images_base = crate::paths::images_root();
-
-    for base_path in gallery_roots {
-        let base = Path::new(&base_path);
-        if let Some(dir_name) = base.file_name() {
-            let slug = dir_name.to_string_lossy().to_lowercase().replace(' ', "-");
-            if slug == gallery_name {
-                find_images_for_gallery(base, &images_base, &mut photos);
-                photos.sort_by(|a, b| {
-                    // Sort by subfolder first, then by filename
-                    match (&a.subfolder, &b.subfolder) {
-                        (Some(sf_a), Some(sf_b)) => {
-                            // Both have subfolders, compare them first
-                            match sf_a.cmp(sf_b) {
-                                std::cmp::Ordering::Equal => a.filename.cmp(&b.filename),
-                                other => other,
-                            }
-                        }
-                        (Some(_), None) => std::cmp::Ordering::Greater, // Photos in subfolders come after root
-                        (None, Some(_)) => std::cmp::Ordering::Less,    // Root photos come first
-                        (None, None) => a.filename.cmp(&b.filename), // Both in root, sort by filename
-                    }
-                });
-                return Some(photos);
-            }
-        }
-    }
-
-    None
+    let dir = gallery_directories_in(&images_base)
+        .into_iter()
+        .map(PathBuf::from)
+        .find(|dir| {
+            dir.file_name()
+                .is_some_and(|name| gallery_slug(&name.to_string_lossy()) == gallery_name)
+        })?;
+    let mut photos = Vec::new();
+    find_images_for_gallery(&dir, &images_base, &mut photos);
+    // Photos directly in the gallery first, then those of each subfolder.
+    photos.sort_by(|a, b| (&a.subfolder, &a.filename).cmp(&(&b.subfolder, &b.filename)));
+    Some((dir, photos))
 }
 
 /// Load photos from all galleries
@@ -1198,7 +1202,7 @@ pub fn load_all_gallery_photos() -> Vec<PhotoInfo> {
             // Extract gallery name from directory path
             let gallery_name = gallery_path_buf.file_name().map_or_else(
                 || "home".to_string(),
-                |n| n.to_string_lossy().to_lowercase().replace(' ', "-"),
+                |n| gallery_slug(&n.to_string_lossy()),
             );
 
             find_images_recursive_with_gallery(

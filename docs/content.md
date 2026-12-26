@@ -7,7 +7,8 @@ images for READMEs. Back to the [README](../README.md).
 
 A gallery is any subdirectory of `IMAGES_DIR` (default `public/images/`). The
 directory name is the gallery's display name, and also its URL slug once it's
-lowercased with spaces turned into dashes. Create a folder and put images in it:
+lowercased with spaces turned into dashes: `Night Sky/` is at `/gallery/night-sky`.
+Create a folder and put images in it:
 
 ```
 public/images/
@@ -52,6 +53,12 @@ The filename, minus its extension, becomes the photo's title after a little tidy
 - a leading `N - ` or `N.N - ` ordering prefix is stripped
   (`3 - space needle.jpg` → "space needle"),
 - `-` and `_` become spaces (`my_photo.jpg` → "my photo").
+
+A photo's page is at `/gallery/<gallery>/<photo>`. The last part comes from the
+filename too: without the extension and the ordering prefix, lowercased, with spaces
+and underscores turned into dashes. Two galleries can each have a `sunset.jpg`. Within
+one gallery, subfolders included, give photos different names: when two share an
+address, only the first of them opens.
 
 Photos sort alphabetically by filename, so prefix files with numbers
 (`1 - …`, `2 - …`) to set the order. Files in a subfolder sort after the
