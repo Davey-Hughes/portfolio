@@ -1,13 +1,14 @@
 import { test, expect, type Locator, type Page } from "@playwright/test";
 
-// Relies on the opensource.toml that `cargo run --example gen_fixtures` writes next
-// to the fixture config; see FIXTURE_OPEN_SOURCE in examples/gen_fixtures.rs. The
+// Relies on the pages/open-source.toml and pages/talks.toml that
+// `cargo run --example gen_fixtures` writes next to the fixture config; see
+// FIXTURE_OPEN_SOURCE and FIXTURE_TALKS in examples/gen_fixtures.rs. The
 // screenshot tests also need README_ASSETS_DIR, which serves the card's image.
 test.describe("Open Source Page", () => {
   test("renders both sections in order", async ({ page }) => {
     await page.goto("/open-source", { waitUntil: "networkidle" });
 
-    await expect(page.locator(".open-source-page h1")).toHaveText("Open Source");
+    await expect(page.locator(".cards-page h1")).toHaveText("Open Source");
     await expect(page.locator(".oss-intro")).toContainText(
       "Fixture intro for the end-to-end suite.",
     );
@@ -106,13 +107,43 @@ test.describe("Open Source Page", () => {
     await expect(page).toHaveURL("/open-source");
   });
 
-  test("About links to the page", async ({ page }) => {
+  test("About has no link to the page", async ({ page }) => {
     await page.goto("/about", { waitUntil: "networkidle" });
 
-    await page.locator(".about-open-source a").click();
+    await expect(page.locator(".about-page h1")).toBeVisible();
+    await expect(page.locator('main a[href="/open-source"]')).toHaveCount(0);
+  });
 
-    await expect(page).toHaveURL("/open-source");
-    await expect(page.locator(".open-source-page")).toBeVisible();
+  // Text pages share one route, so this is a change of its param, not of the page.
+  test("a link from one text page to another shows the other page", async ({ page }) => {
+    await page.goto("/open-source", { waitUntil: "networkidle" });
+    // The marker only survives a client-side change; a full page load would show the
+    // right page whether or not the change works.
+    await page.evaluate(() => {
+      (window as unknown as { stayed: boolean }).stayed = true;
+      for (const slug of ["talks", "open-source"]) {
+        const a = document.createElement("a");
+        a.href = `/${slug}`;
+        a.id = `to-${slug}`;
+        a.textContent = slug;
+        document.body.append(a);
+      }
+    });
+
+    await page.click("#to-talks");
+    await expect(page).toHaveURL("/talks");
+    await expect(page.locator(".cards-page h1")).toHaveText("talks");
+    await expect(page.locator(".oss-section h2")).toHaveText(["Talks"]);
+    await expect(page.locator(".oss-card h3")).toHaveText(["Fixture Talk"]);
+    await expect(page.locator(".oss-card h3")).toHaveId("fixture-talk");
+    await expect(page.locator(".oss-intro")).toHaveCount(0);
+
+    await page.click("#to-open-source");
+    await expect(page.locator(".cards-page h1")).toHaveText("Open Source");
+    await expect(page.locator(".oss-section h2")).toHaveText(["Projects", "Contributions"]);
+    await expect(page.locator(".oss-image")).toHaveCount(2);
+    await expect.poll(() => page.locator("main").getAttribute("aria-busy")).toBeNull();
+    expect(await page.evaluate(() => (window as unknown as { stayed?: boolean }).stayed)).toBe(true);
   });
 
   test("keeps the 900px measure however narrow the content", async ({ page }) => {
@@ -129,7 +160,7 @@ test.describe("Open Source Page", () => {
         .forEach((el) => el.remove()),
     );
 
-    const box = await page.locator(".open-source-page").boundingBox();
+    const box = await page.locator(".cards-page").boundingBox();
     expect(box?.width).toBe(900);
   });
 
@@ -695,7 +726,7 @@ test.describe("Open Source Page heading links", () => {
     await expect.poll(() => opacity(link)).toBe("1");
     const icon = (await link.boundingBox())!;
     const text = (await name.boundingBox())!;
-    const pageBox = (await page.locator(".open-source-page").boundingBox())!;
+    const pageBox = (await page.locator(".cards-page").boundingBox())!;
     expect(icon.x + icon.width).toBeLessThanOrEqual(text.x);
     expect(text.x - (icon.x + icon.width)).toBeLessThan(12);
     // Level with the heading's letters, all capitals. Centred on the line instead,

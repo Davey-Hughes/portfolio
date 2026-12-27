@@ -1,16 +1,20 @@
-# Open Source Page Example
-# Copy this file to opensource.toml (next to config.toml) and replace the entries.
+# Text Page Example: an Open Source Page
+# Copy this file to open-source.toml, in the same folder (pages/, next to
+# config.toml), and replace the entries.
 # TOML format: https://toml.io/
 #
-# The /open-source page and the "Open source" link on the About page appear only
-# while this file exists, parses, and lists at least one project or contribution.
-# A parse error or an unknown key hides both and is logged by the server, so a
-# typo never publishes a half-broken page.
+# Every pages/<name>.toml is a page of the site at /<name>: this one is
+# /open-source, which /os redirects to. A name may have a-z, 0-9 and dashes, and
+# can't be an address the site uses itself, such as about.
 #
-# Cards render in the order they appear in this file.
+# The page appears only while its file exists, parses, and lists at least one card.
+# A parse error or an unknown key hides it and is logged by the server, so a typo
+# never publishes a half-broken page.
 #
-# Each card's heading has its own link, made from its name: "Some Upstream" below
-# is /open-source#some-upstream. Renaming a card changes its link.
+# Sections, and the cards in them, render in the order they appear in this file.
+#
+# Each section's and each card's heading has its own link, made from its name:
+# "Some Upstream" below is /open-source#some-upstream. Renaming one changes its link.
 #
 # `summary` takes Markdown: [text](url) for a link, lines starting with "- " for
 # bullet points (or "1. " for numbered ones), and a blank line between paragraphs.
@@ -40,11 +44,21 @@
 # anyone can download it, comments and commented-out entries included. Keep
 # drafts and private notes out of it.
 
+# Optional: the page's name. Defaults to the file name, dashes as spaces.
+title = "Open Source"
+
+# Required: the page's layout. "cards", the only one, shows lists of cards.
+type = "cards"
+
 # Optional: a paragraph under the page heading.
 intro = "Things I've built, and projects I've contributed to."
 
-# Your own projects. Each [[projects]] block is one card.
-[[projects]]
+# Each [[sections]] block is a heading, and each [[sections.cards]] block after it is
+# one card under that heading. A section without cards isn't shown.
+[[sections]]
+heading = "Projects"
+
+[[sections.cards]]
 name = "portfolio"                                # required
 url = "https://example.com/you/portfolio"        # optional; the name links here
 website = "https://portfolio.example"            # optional; shown beside the name as its domain
@@ -55,12 +69,14 @@ image_alt = "The portfolio home page"            # optional; defaults to "<name>
 image_invert = false                             # optional; see `image_invert` above
 image_card = "/readme/portfolio/card-small.webp" # optional; what the card shows instead
 
-[[projects]]
+[[sections.cards]]
 name = "another-project"
 summary = "A card with no url renders its name as plain text."
 
-# Upstream projects you've contributed to. Same fields as [[projects]].
-[[contributions]]
+[[sections]]
+heading = "Contributions"
+
+[[sections.cards]]
 name = "Some Upstream"
 url = "https://example.com/upstream/some-upstream"
 summary = """
@@ -72,15 +88,15 @@ tags = ["C", "Vulkan"]
 
 # Optional: links to notable pieces of work, shown under the card.
 # Each highlight needs both a title and a url.
-[[contributions.highlights]]
+[[sections.cards.highlights]]
 title = "#123 A notable change"
 url = "https://example.com/upstream/some-upstream/pull/123"
 
-[[contributions.highlights]]
+[[sections.cards.highlights]]
 title = "#456 Another one"
 url = "https://example.com/upstream/some-upstream/pull/456"
 
-[[contributions]]
+[[sections.cards]]
 name = "Another Upstream"
 url = "https://example.com/upstream/another-upstream"
 summary = "A contribution card without highlights."

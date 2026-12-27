@@ -1,4 +1,4 @@
-//! Markdown in the `summary` of an `opensource.toml` card, turned into the HTML the
+//! Markdown in the `summary` of a text page's card, turned into the HTML the
 //! card shows.
 
 use pulldown_cmark::{CowStr, Event, LinkType, Parser, Tag, TagEnd, html};

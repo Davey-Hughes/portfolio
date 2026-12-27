@@ -8,6 +8,7 @@ images for READMEs. Back to the [README](../README.md).
 A gallery is any subdirectory of `IMAGES_DIR` (default `public/images/`). The
 directory name is the gallery's display name, and also its URL slug once it's
 lowercased with spaces turned into dashes: `Night Sky/` is at `/gallery/night-sky`.
+A backslash becomes a dash too, here and in a photo's address.
 Create a folder and put images in it:
 
 ```
@@ -143,7 +144,8 @@ site_tagline = "Photography"
 # site_copyright = "© 2025 Davey Hughes."        # auto-generated from site_name + year if omitted
 
 # Optional: nav order. List gallery slugs first-to-last; galleries not listed
-# fall through alphabetically afterwards. Slug = lowercased dir name, spaces→dashes.
+# fall through alphabetically afterwards. Slug = lowercased dir name, spaces and
+# backslashes→dashes.
 gallery_order = ["film", "city", "nature", "portraits"]
 
 # Optional: licensing shown on the About page. Omit and it states all rights
@@ -169,21 +171,35 @@ The about page also uses two files in `public/content/`:
 - `profile.jpg`, `profile.png` or `profile.webp`: the profile photo, the first of
   those that exists. Without one, the page shows no photo.
 
-### Open source page
+### Text pages
 
-`public/content/opensource.toml` lists your own projects and your upstream
-contributions, and the site renders it at `/open-source` (`/os` redirects there,
-for short links). Copy
-[`public/content/opensource.toml.example`](../public/content/opensource.toml.example)
-to start. The page, and an "Open source" link under the About text, appear only
-while this file exists, parses and lists at least one entry. Otherwise
-`/open-source` answers with the site's not-found page (HTTP 404) and the About page
-has no link.
+Each `public/content/pages/<name>.toml` is a page of the site at `/<name>`. To make
+an open source page at `/open-source` (`/os` redirects there, for short links), copy
+[`public/content/pages/open-source.toml.example`](../public/content/pages/open-source.toml.example)
+to `open-source.toml` in the same folder.
+
+A name may have the letters a to z, digits and dashes, but no dash at the start or the
+end. It can't be an address the site uses itself: `about`, `contact`, `gallery`, `os`,
+`images`, `content`, `readme`, `api`, `pkg` or `healthz`. The server logs a `.toml`
+file whose name breaks either rule, and ignores files of any other type.
+
+Every page has a link in the nav, named by its `title`. The links come after the
+galleries and before About, in order of file name. On a screen under 960px wide, all the
+nav's links are behind a menu button, three lines at the right of the bar.
+
+A page appears only while its file exists, parses and lists at least one card.
+Otherwise its address answers with the site's not-found page (HTTP 404) and the nav
+leaves it out. One broken file hides only its own page.
 
 ```toml
+title = "Open Source"              # optional; defaults to the file name, dashes as spaces
+type  = "cards"                    # required; the page's layout
 intro = "Things I've built, and projects I've contributed to."   # optional
 
-[[projects]]                       # your own work; one block per card
+[[sections]]                       # a heading with cards under it; as many as you like
+heading = "Projects"               # required
+
+[[sections.cards]]                 # one block per card
 name    = "portfolio"              # required
 url     = "https://github.com/you/portfolio"   # optional; the name links here
 website = "https://you.example"    # optional; shown beside the name as its domain
@@ -194,29 +210,44 @@ image_alt = "The portfolio home page"    # optional; defaults to "<name> screens
 image_invert = false               # optional; see below
 image_card = "/readme/portfolio/card-small.webp"  # optional; what the card shows instead
 
-[[contributions]]                  # upstream projects; same fields as [[projects]]
+[[sections]]
+heading = "Contributions"
+
+[[sections.cards]]
 name    = "Some Upstream"
 url     = "https://github.com/org/some-upstream"
 summary = "What you worked on there."
 
-[[contributions.highlights]]       # optional links under a card; title + url required
+[[sections.cards.highlights]]      # optional links under a card; title + url required
 title = "#123 A notable change"
 url   = "https://github.com/org/some-upstream/pull/123"
 ```
 
-Cards appear in file order. Unknown keys are rejected, so a typo such as
-`highlight` for `highlights` hides the page instead of quietly dropping that
-data. The server logs the parse error.
+`cards` is the only `type` so far. Sections and cards appear in file order, and a
+section without cards isn't shown. Unknown keys are rejected, so a typo such as
+`highlight` for `highlights` hides the page instead of quietly dropping that data.
+The server logs the parse error with its line number. It logs a problem with a file once,
+and again if the file changes and still has one.
 
-Each heading has its own link: `/open-source#projects`, `/open-source#contributions`,
-and one per card made from its name. The name's letters a to z and digits are kept,
-in lower case, and whatever comes between them becomes a single dash, so "Linux
-kernel: amdgpu" is `#linux-kernel-amdgpu` and "C++" is `#c`. A name with no letter
-or digit gets `#card`. A link that is already taken, by a section heading, by a card
-further up, or `#leptos`, which the page's stylesheet uses, gets `-2` on the end
-(then `-3`, and so on). On a computer, hovering a heading shows a link icon beside
-it, and a click on the icon copies the address. Phones show no icon, but the links
-work there. Renaming a card changes its link, so links already shared stop pointing
+Older versions read the open source page from `public/content/opensource.toml`, which
+is now ignored. To move one, put it at `pages/open-source.toml` and add
+`title = "Open Source"` and `type = "cards"` at the top. Then add a `[[sections]]` block
+with `heading = "Projects"` above the first `[[projects]]`, and one with
+`heading = "Contributions"` above the first `[[contributions]]`. Last, rename each
+`[[projects]]` and `[[contributions]]` to `[[sections.cards]]`, and their
+highlights to `[[sections.cards.highlights]]`. Those headings keep the
+`#projects` and `#contributions` links working.
+
+Each heading has its own link, made from its text: `/open-source#projects` for the
+section above, and `/open-source#some-upstream` for the card. The letters a to z and
+digits are kept, in lower case, and whatever comes between them becomes a single dash,
+so "Linux kernel: amdgpu" is `#linux-kernel-amdgpu` and "C++" is `#c`. A heading with
+no letter or digit gets `#card`. A link that is already taken, by a heading further up
+or by the site itself, which uses `#leptos` and `#nav-links`, gets `-2` on the end
+(then `-3`, and so on). Sections take their links before any card does, so a card never
+takes a section's. On a computer, hovering a heading shows a link icon beside it, and
+a click on the icon copies the address. Phones show no icon, but the links work there.
+Renaming a section or a card changes its link, so links already shared stop pointing
 at it.
 
 `summary` takes Markdown, as a README does: `[text](https://…)` for a link, lines
@@ -269,8 +300,8 @@ than `image_invert`, so the same rule applies: update the server first.
 
 The whole content directory is also served as static files under `/content/`,
 which is how the profile image reaches the browser. That means anyone can
-download `opensource.toml` as-is from `/content/opensource.toml`, comments and
-commented-out entries included, so keep drafts and private notes out of it.
+download `pages/open-source.toml` as-is from `/content/pages/open-source.toml`, comments
+and commented-out entries included, so keep drafts and private notes out of it.
 
 ### Per-gallery layout
 
@@ -314,8 +345,8 @@ instead of in git. A file at `<README_ASSETS_DIR>/<repo>/<file>` (default
 for example, is `/readme/portfolio/home.webp`. Only webp, png, jpg, jpeg, gif, avif,
 mp4 and webm files are served, and anything else, SVG and directory paths included, is
 a 404. Responses carry `Cache-Control: no-cache`, so you can replace a file in place
-under the same name. An address with a `v` in its query, as the open-source page
-gives its screenshots, is cached for a year instead.
+under the same name. An address with a `v` in its query, as the text pages give
+their screenshots, is cached for a year instead.
 
 The server picks `README_ASSETS_DIR` once, at startup. When running without Docker,
 create `public/readme` before starting the server, or set the variable. If

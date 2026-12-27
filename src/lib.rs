@@ -1,7 +1,7 @@
 pub mod app;
 pub mod config;
-pub mod open_source;
 pub mod server;
+pub mod text_pages;
 pub mod types;
 
 #[cfg(feature = "ssr")]

@@ -28,8 +28,9 @@ site_tagline = "Photography"
 
 # Optional: Control the order galleries appear in the nav bar.
 # Each entry is a gallery slug (the lowercased directory name in public/images/
-# with spaces replaced by dashes). Galleries listed here are shown first in the
-# given order; any galleries not listed fall through alphabetically afterwards.
+# with spaces and backslashes replaced by dashes). Galleries listed here are shown
+# first in the given order; any galleries not listed fall through alphabetically
+# afterwards.
 # gallery_order = ["landscapes", "portraits", "film"]
 
 # Custom sections (optional)

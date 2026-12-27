@@ -63,24 +63,23 @@ portfolio/
 │   ├── gallery.rs            # gallery/photo discovery, EXIF/XMP + film-stock parsing,
 │   │                         #   title/slug derivation
 │   ├── config.rs             # loads SiteConfig from content/config.toml
-│   ├── open_source.rs        # opensource.toml types + loader for /open-source
 │   ├── paths.rs              # where files live: IMAGES_DIR, GALLERY_PATH, env dir lookup
 │   ├── image_cache.rs        # on-disk WebP cache: process / prewarm / cleanup
 │   ├── image_params.rs       # width/quality preset validation for the image endpoint
-│   ├── markdown.rs           # Markdown in open-source card summaries, to HTML
+│   ├── markdown.rs           # Markdown in text page card summaries, to HTML
 │   ├── mosaic.rs             # mosaic gallery layout generation
 │   ├── readme_assets.rs      # file types the /readme mount serves (allowlist)
 │   ├── server.rs             # server functions, in-memory caches, watcher plumbing
 │   ├── test_support.rs       # unit-test helpers (EnvVarGuard for env vars)
+│   ├── text_pages.rs         # text pages: content/pages/*.toml types + loader
 │   ├── trailing_slash.rs     # redirects a page address with a trailing slash
 │   └── types.rs              # shared types (PhotoInfo, GalleryConfig, PhotoConfig, …)
 ├── style/main.scss           # all site styles (compiled to app.css by cargo-leptos)
 ├── public/                   # runtime content (GITIGNORED except examples/READMEs)
 │   ├── images/               # one subdirectory per gallery (see docs/content.md)
-│   ├── content/              # config.toml, about.txt, profile image, opensource.toml
+│   ├── content/              # config.toml, about.txt, profile image, pages/*.toml
 │   ├── readme/               # images for READMEs, served at /readme/ (see docs/content.md)
 │   └── cache/                # generated compressed WebP images (safe to delete)
-├── assets/                   # optional static assets copied to the site root
 ├── end2end/                  # Playwright end-to-end tests
 ├── docs/                     # content, deployment, development and contributing docs
 ├── Dockerfile                # multi-stage build → minimal Alpine runtime

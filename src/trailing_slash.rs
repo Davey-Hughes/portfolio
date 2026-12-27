@@ -8,11 +8,12 @@
 //! saw a missing page, and a visitor saw a working one. (With two slashes the router
 //! matched nothing either, and the not-found page showed.)
 //!
-//! Only GET and HEAD requests for addresses shaped like one of the app's page
-//! routes are redirected. Nothing else is touched: not `/` itself, not `/pkg`
-//! (which the Leptos fallback serves from the site root), not the file mounts
-//! (`/images`, `/content`, `/readme`) and not the server functions. Those keep their
-//! own answers for their own paths; `/readme/<repo>/`, for one, must stay a 404.
+//! Only GET and HEAD requests are redirected, for addresses shaped like one of the
+//! app's page routes and for the text pages that exist. Nothing else is touched: not
+//! `/` itself, not `/pkg` (which the Leptos fallback serves from the site root), not
+//! the file mounts (`/images`, `/content`, `/readme`) and not the server functions.
+//! Those keep their own answers for their own paths; `/readme/<repo>/`, for one, must
+//! stay a 404.
 
 use axum::{
     extract::{Request, State},
@@ -23,15 +24,26 @@ use axum::{
 use leptos_axum::AxumRouteListing;
 use std::sync::Arc;
 
-/// The app's page routes, as axum paths such as `/gallery/{name}`: the state
-/// [`redirect`] runs with.
+/// The text pages' route. Its shape is any one segment, which `/os/`, `/pkg/` and
+/// every unknown address have too, so a redirect goes by whether the page exists.
+const TEXT_PAGE_ROUTE: &str = "/{page}";
+
+/// The app's page routes, as axum paths such as `/gallery/{name}`, all but
+/// [`TEXT_PAGE_ROUTE`]: the state [`redirect`] runs with.
 #[derive(Clone)]
 pub struct PageRoutes(Arc<[String]>);
 
 impl PageRoutes {
     /// `routes` as `generate_route_list` gives them.
     pub fn new(routes: &[AxumRouteListing]) -> Self {
-        Self(routes.iter().map(|route| route.path().to_owned()).collect())
+        Self(
+            routes
+                .iter()
+                .map(AxumRouteListing::path)
+                .filter(|path| *path != TEXT_PAGE_ROUTE)
+                .map(str::to_owned)
+                .collect(),
+        )
     }
 
     /// Where a request for `uri` belongs instead, if it is a page address with a
@@ -39,13 +51,21 @@ impl PageRoutes {
     fn canonical_location(&self, uri: &Uri) -> Option<String> {
         let path = uri.path();
         let trimmed = path.trim_end_matches('/');
-        if trimmed.len() == path.len() || !self.0.iter().any(|route| fits(trimmed, route)) {
+        if trimmed.len() == path.len() || !self.is_page(trimmed) {
             return None;
         }
         Some(match uri.query() {
             Some(query) => format!("{trimmed}?{query}"),
             None => trimmed.to_owned(),
         })
+    }
+
+    /// Whether `path`, without trailing slashes, is a page's address.
+    fn is_page(&self, path: &str) -> bool {
+        self.0.iter().any(|route| fits(path, route))
+            || path
+                .strip_prefix('/')
+                .is_some_and(|slug| crate::text_pages::load_page(slug).is_some())
     }
 }
 
@@ -92,6 +112,7 @@ pub async fn redirect(State(pages): State<PageRoutes>, req: Request, next: Next)
 mod tests {
     use super::*;
     use crate::app::App;
+    use crate::test_support::EnvVarGuard;
     use serial_test::serial;
     use std::sync::LazyLock;
 
@@ -115,9 +136,27 @@ mod tests {
         PAGES.canonical_location(&Uri::from_static(uri))
     }
 
+    /// A content directory with one page, `open-source`, and one page file that doesn't
+    /// load, `broken`; the site's while the guard lives.
+    fn content_dir() -> (tempfile::TempDir, EnvVarGuard) {
+        let dir = tempfile::tempdir().unwrap();
+        let pages = dir.path().join("pages");
+        std::fs::create_dir(&pages).unwrap();
+        std::fs::write(
+            pages.join("open-source.toml"),
+            "type = \"cards\"\n[[sections]]\nheading = \"H\"\n\
+             [[sections.cards]]\nname = \"P\"\nsummary = \"S\"\n",
+        )
+        .unwrap();
+        std::fs::write(pages.join("broken.toml"), "not = [toml").unwrap();
+        let guard = EnvVarGuard::set("ABOUT_CONTENT_PATH", dir.path());
+        (dir, guard)
+    }
+
     #[test]
     #[serial]
     fn page_addresses_lose_the_trailing_slash() {
+        let _content = content_dir();
         for (from, to) in [
             ("/about/", "/about"),
             ("/contact/", "/contact"),
@@ -129,7 +168,7 @@ mod tests {
         }
     }
 
-    // The redirect goes by the address's shape, not by what exists: a missing
+    // For these the redirect goes by the address's shape, not by what exists: a missing
     // gallery or photo is redirected too, and answers 404 at its one address.
     #[test]
     #[serial]
@@ -174,6 +213,7 @@ mod tests {
     #[test]
     #[serial]
     fn mounts_and_other_addresses_are_left_alone() {
+        let _content = content_dir();
         for uri in [
             "/pkg/",
             "/images/",
@@ -185,6 +225,7 @@ mod tests {
             "/healthz/",
             "/os/",
             "/no-such-page/",
+            "/broken/",
             "/gallery/",
             "/gallery//",
             "/gallery//laika/",

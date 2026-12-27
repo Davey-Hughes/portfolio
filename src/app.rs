@@ -1,10 +1,10 @@
 use crate::config::SiteConfig;
-use crate::open_source::{CONTRIBUTIONS_ID, OpenSourceEntry, PROJECTS_ID};
 use crate::server::{
     get_about_content, get_all_gallery_photos, get_galleries, get_gallery_data_by_name,
-    get_home_gallery_config, get_home_gallery_data, get_open_source, get_site_config,
-    has_open_source, random_home_photo,
+    get_home_gallery_config, get_home_gallery_data, get_site_config, get_text_page,
+    random_home_photo,
 };
+use crate::text_pages::{Card, CardsPage, PageBody, Section};
 use crate::types::{AllPhotos, PhotoInfo, ViewerImage};
 use leptos::prelude::*;
 use leptos::wasm_bindgen::JsCast;
@@ -18,11 +18,13 @@ use leptos_router::{
 };
 
 /// The `id` of the stylesheet's `<link>` in every page's `<head>`, which no heading
-/// on `/open-source` may have too: `OpenSourcePage` hands it to
-/// [`OpenSourceContent::card_ids`].
-///
-/// [`OpenSourceContent::card_ids`]: crate::open_source::OpenSourceContent::card_ids
+/// on a text page may have too: `get_text_page` hands it to
+/// [`CardsPage::with_heading_ids`].
 pub const STYLESHEET_ID: &str = "leptos";
+
+/// The `id` of the nav's list of links, which the Menu button and the script in
+/// [`shell`] find it by. Kept from headings as [`STYLESHEET_ID`] is.
+pub const NAV_LINKS_ID: &str = "nav-links";
 
 #[must_use]
 pub fn shell(options: LeptosOptions) -> impl IntoView {
@@ -47,8 +49,22 @@ pub fn shell(options: LeptosOptions) -> impl IntoView {
                 <AutoReload options=options.clone() />
                 <HydrationScripts options />
                 <MetaTags />
+                // The first two listeners close the small-screen menu when a link in it is
+                // followed and when the browser goes back or forward: the router changes
+                // the page without a reload, which would leave the menu open over the new
+                // one. A browser without popovers has no `hidePopover`, and no menu to
+                // close. The braces keep `closeMenu` out of the page's globals.
                 <script>
                     r#"
+                    {
+                        const closeMenu = function() {
+                            document.getElementById('nav-links')?.hidePopover?.();
+                        };
+                        document.addEventListener('click', function(e) {
+                            if (e.target.closest('#nav-links a')) closeMenu();
+                        });
+                        window.addEventListener('popstate', closeMenu);
+                    }
                     document.addEventListener('DOMContentLoaded', function() {
                         document.addEventListener('contextmenu', function(e) {
                             if (e.target.tagName === 'IMG') {
@@ -78,8 +94,8 @@ fn site_config() -> Resource<Result<SiteConfig, ServerFnError>> {
     expect_context::<SiteConfigResource>().0
 }
 
-/// Set by a page that loads new data without a change of route (one gallery to
-/// another), so `<main>` is marked busy for it as it is for the router's own page
+/// Set by a page that loads new data without a change of route (one gallery or text
+/// page to another), so `<main>` is marked busy for it as it is for the router's own page
 /// changes.
 #[derive(Clone, Copy)]
 struct PageLoading(WriteSignal<bool>);
@@ -129,8 +145,9 @@ pub fn App() -> impl IntoView {
     // With a setter, the router runs a change to another route as a transition: the
     // old page stays until the resources the new page creates while it is being built
     // have resolved, so a page never shows up half-empty with the footer pulled up
-    // into view. A param change within one route (one gallery to another) doesn't go
-    // through this; GalleryPage handles that itself.
+    // into view. A param change within one route (one gallery to another, or one text
+    // page to another) doesn't go through this; GalleryPage and TextPageView handle
+    // that themselves.
     //
     // The router reports the start and the end of each page change through the
     // setter. When a second click overtakes a page that is still loading, the router
@@ -157,7 +174,7 @@ pub fn App() -> impl IntoView {
                 <Routes fallback=|| view! { <NotFound /> }>
                     // Four pages can answer other than 200. The home, gallery and photo
                     // pages answer 503 while the images share is down; the gallery, photo
-                    // and open-source pages answer 404 when there is no such page.
+                    // and text pages answer 404 when there is no such page.
                     // leptos_axum sends the status with the first chunk of HTML, and
                     // streamed, that chunk can leave before the data has decided the
                     // status, so these render whole first (Async). PartiallyBlocked would
@@ -178,12 +195,10 @@ pub fn App() -> impl IntoView {
                         ssr=SsrMode::Async
                     />
                     <Route path=StaticSegment("about") view=AboutPage />
-                    <Route
-                        path=StaticSegment("open-source")
-                        view=OpenSourcePage
-                        ssr=SsrMode::Async
-                    />
                     <Route path=StaticSegment("contact") view=ContactPage />
+                    // Last, because it matches any one segment: the router takes the
+                    // first route that fits.
+                    <Route path=ParamSegment("page") view=TextPageView ssr=SsrMode::Async />
                 </Routes>
             </main>
             <Footer />
@@ -215,46 +230,71 @@ fn photo_href(photo: &PhotoInfo) -> String {
     )
 }
 
-// Helper component for gallery navigation links
-#[component]
-fn GalleryNavLinks() -> impl IntoView {
-    let galleries = Resource::new(|| (), |()| async { get_galleries().await });
-
+/// One link of the nav.
+fn nav_link(href: String, label: String) -> impl IntoView {
     view! {
-        <Suspense>
-            {move || {
-                galleries
-                    .get()
-                    .and_then(std::result::Result::ok)
-                    .map(|gallery_list| {
-                        gallery_list
-                            .into_iter()
-                            .map(|gallery| {
-                                view! {
-                                    <li>
-                                        <A href=gallery_href(&gallery.slug)>{gallery.name}</A>
-                                    </li>
-                                }
-                            })
-                            .collect_view()
-                    })
-            }}
-        </Suspense>
+        <li>
+            <A href=href>{label}</A>
+        </li>
     }
 }
 
-// Helper component for navigation links list
+/// The address and name of every gallery and then every text page, for the nav. The
+/// server finds them and sends them with the page, and the browser never asks for them.
+///
+/// A `SharedValue`, because a resource takes more of the WASM budget. One list of plain
+/// pairs, because a list for each kind, of that kind's own type, takes more too.
+fn site_links() -> Vec<(String, String)> {
+    SharedValue::new(|| {
+        #[cfg(feature = "ssr")]
+        {
+            let galleries = crate::gallery::load_galleries()
+                .into_iter()
+                .map(|gallery| (gallery_href(&gallery.slug), gallery.name));
+            let pages = crate::text_pages::load_pages()
+                .into_iter()
+                .map(|page| (format!("/{}", page.slug), page.title));
+            galleries.chain(pages).collect::<Vec<_>>()
+        }
+        #[cfg(not(feature = "ssr"))]
+        {
+            Vec::new()
+        }
+    })
+    .into_inner()
+}
+
+/// What the Menu button shows: three lines, or an X while the menu is open. The
+/// stylesheet picks which. One drawing holds both, so the symbol stays put as they swap.
+///
+/// Raw HTML, as the browser then takes the whole of it from the page: elements in `view!`
+/// would add their code to the WASM bundle.
+const MENU_SYMBOL: &str = r#"<svg viewBox="0 0 22 22" aria-hidden="true"><path class="nav-menu-lines" d="M0 5h22M0 11h22M0 17h22"/><path class="nav-menu-x" d="M.5.5l21 21M21.5.5l-21 21"/></svg>"#;
+
+/// The nav's links, and the button that shows them as a menu on a small screen.
+///
+/// The list is a popover, so the browser opens and closes the menu, and tells
+/// assistive technology which it is. On a wide screen the stylesheet shows the list as
+/// a row in the bar, open or not, and hides the button.
 #[component]
 fn NavLinksList() -> impl IntoView {
+    let mut links: Vec<_> = site_links()
+        .into_iter()
+        .map(|(href, label)| nav_link(href, label))
+        .collect();
+    links.push(nav_link("/about".to_string(), "About".to_string()));
+    links.push(nav_link("/contact".to_string(), "Contact".to_string()));
+
     view! {
-        <ul class="nav-links">
-            <GalleryNavLinks />
-            <li>
-                <A href="/about">"About"</A>
-            </li>
-            <li>
-                <A href="/contact">"Contact"</A>
-            </li>
+        <button
+            type="button"
+            class="nav-menu"
+            aria-label="Menu"
+            popovertarget=NAV_LINKS_ID
+            inner_html=MENU_SYMBOL
+        ></button>
+        <ul id=NAV_LINKS_ID class="nav-links" popover="auto">
+            {links}
         </ul>
     }
 }
@@ -287,7 +327,7 @@ fn NavBrand() -> impl IntoView {
 #[component]
 fn Nav() -> impl IntoView {
     view! {
-        <nav class="navbar">
+        <nav class="navbar" aria-label="Main">
             <div class="nav-container">
                 <NavBrand />
                 <NavLinksList />
@@ -835,15 +875,13 @@ fn GalleryPage() -> impl IntoView {
                     }
                 };
                 let slug = name.to_lowercase().replace(' ', "-");
-                let gallery_config = galleries
+                // The heading is the directory's name, which the slug can't be turned back
+                // into. A gallery not in the list, such as `home`, has the slug's words.
+                let (name, gallery_config) = galleries
                     .get()
                     .and_then(std::result::Result::ok)
-                    .and_then(|gallery_list| {
-                        gallery_list
-                            .into_iter()
-                            .find(|g| g.slug == slug)
-                            .and_then(|g| g.config)
-                    });
+                    .and_then(|gallery_list| gallery_list.into_iter().find(|g| g.slug == slug))
+                    .map_or((name, None), |g| (g.name, g.config));
                 let photos = match data {
                     Ok(data) if !data.photos.is_empty() => {
                         let data = std::sync::Arc::unwrap_or_clone(data);
@@ -1074,7 +1112,7 @@ fn load_failed<T, E>(value: Option<&Result<T, E>>) -> bool {
 }
 
 /// The one page for every not-found case: an unknown address, a missing gallery
-/// or photo, and `/open-source` without a usable file.
+/// or photo, and a text page without a usable file.
 ///
 /// On the server it sets 404 while it renders. That status reaches the client
 /// only because the routes that can end here render with `SsrMode::Async`, or,
@@ -1301,7 +1339,7 @@ fn focus_viewer_control(selector: &str) {
 }
 
 /// Fullscreen image viewer with zoom/pan/pinch controls, used by the photo page
-/// and by screenshots on `/open-source` cards. Owns all the browser-event
+/// and by screenshots on a text page's cards. Owns all the browser-event
 /// closures so its parent doesn't have to thread state through ~14 separate
 /// handlers.
 #[component]
@@ -2174,32 +2212,8 @@ fn AboutPage() -> impl IntoView {
     view! {
         <div class="about-page">
             <AboutContent />
-            <OpenSourceLink />
             <LicenseSection />
         </div>
-    }
-}
-
-/// The About page's link to `/open-source`, rendered only while that page has
-/// content. No Suspense fallback: a placeholder would flash a link-shaped gap on
-/// deployments that never add the file.
-#[component]
-fn OpenSourceLink() -> impl IntoView {
-    let has_page = Resource::new(|| (), |()| async { has_open_source().await });
-
-    view! {
-        <Suspense>
-            {move || {
-                matches!(has_page.get(), Some(Ok(true)))
-                    .then(|| {
-                        view! {
-                            <p class="about-open-source">
-                                <A href="/open-source">"Open source"</A>
-                            </p>
-                        }
-                    })
-            }}
-        </Suspense>
     }
 }
 
@@ -2223,7 +2237,7 @@ fn srcset_url(url: &str) -> String {
         })
 }
 
-/// One card on the `/open-source` page. The name links out only when the entry has
+/// One card on a `cards` page. The name links out only when the card has
 /// a non-blank `url`; highlights likewise fall back to plain text. A card with an
 /// `image` shows it beside the text, and a click opens it in the full-screen viewer.
 ///
@@ -2231,19 +2245,20 @@ fn srcset_url(url: &str) -> String {
 /// other sites, whose visit counts read the referrer to see clicks from this page.
 /// Across sites, browsers send only this site's origin.
 #[component]
-fn OssCard(entry: OpenSourceEntry, id: String) -> impl IntoView {
-    let name = match entry.link() {
+fn OssCard(card: Card) -> impl IntoView {
+    let id = card.id.clone();
+    let name = match card.link() {
         Some(url) => view! {
             <a href=url.to_string() target="_blank" rel="noopener">
-                {entry.name.clone()}
+                {card.name.clone()}
             </a>
         }
         .into_any(),
-        None => entry.name.clone().into_any(),
+        None => card.name.clone().into_any(),
     };
     // Beside the heading rather than inside it, so the heading's accessible name
     // stays the project name.
-    let website = entry.website().map(|(href, label)| {
+    let website = card.website().map(|(href, label)| {
         let (href, label) = (href.to_string(), label.to_string());
         view! {
             <span class="oss-website">
@@ -2256,17 +2271,17 @@ fn OssCard(entry: OpenSourceEntry, id: String) -> impl IntoView {
             </span>
         }
     });
-    let tags = (!entry.tags.is_empty()).then(|| {
+    let tags = (!card.tags.is_empty()).then(|| {
         view! {
             <ul class="oss-tags">
-                {entry.tags.iter().map(|t| view! { <li>{t.clone()}</li> }).collect_view()}
+                {card.tags.iter().map(|t| view! { <li>{t.clone()}</li> }).collect_view()}
             </ul>
         }
     });
-    let highlights = (!entry.highlights.is_empty()).then(|| {
+    let highlights = (!card.highlights.is_empty()).then(|| {
         view! {
             <ul class="oss-highlights">
-                {entry
+                {card
                     .highlights
                     .iter()
                     .map(|h| {
@@ -2288,7 +2303,7 @@ fn OssCard(entry: OpenSourceEntry, id: String) -> impl IntoView {
         }
     });
 
-    let link_label = format!("Copy link to the {} card", entry.name.trim());
+    let link_label = format!("Copy link to the {} card", card.name.trim());
     let head = view! {
         <div class="oss-card-head">
             <HeadingLink id=id.clone() label=link_label />
@@ -2296,10 +2311,10 @@ fn OssCard(entry: OpenSourceEntry, id: String) -> impl IntoView {
             {website}
         </div>
     };
-    // HTML the server rendered from the file's Markdown (`get_open_source`).
-    let summary = view! { <div class="oss-summary" inner_html=entry.summary.clone()></div> };
+    // HTML the server rendered from the file's Markdown (`get_text_page`).
+    let summary = view! { <div class="oss-summary" inner_html=card.summary.clone()></div> };
 
-    match entry.image() {
+    match card.image() {
         None => view! {
             <li class="oss-card">
                 {head}
@@ -2311,19 +2326,19 @@ fn OssCard(entry: OpenSourceEntry, id: String) -> impl IntoView {
         .into_any(),
         Some((src, alt)) => {
             let image = ViewerImage::screenshot(src, &alt);
-            let invert = entry.image_invert;
+            let invert = card.image_invert;
             // The desktop slot shows `image_card` when it differs. Phones show the
             // screenshot full width, at 2x or 3x density, which needs more pixels
             // than that file has, so they keep `image`. The media query is the exact
             // complement of the card's phone layout (max-width: 768px in main.scss),
             // so a fractional viewport width can't fall between the two.
-            let card = entry.card_src(src);
-            let desktop = (card != src).then(|| {
-                let card = srcset_url(card);
-                view! { <source media="not all and (max-width: 768px)" srcset=card /> }
+            let card_src = card.card_src(src);
+            let desktop = (card_src != src).then(|| {
+                let card_src = srcset_url(card_src);
+                view! { <source media="not all and (max-width: 768px)" srcset=card_src /> }
             });
             let src = src.to_string();
-            let label = format!("View the {} screenshot full screen", entry.name.trim());
+            let label = format!("View the {} screenshot full screen", card.name.trim());
             let state = ZoomPanState::new();
             let open = move |_| {
                 state.is_fullscreen.set(true);
@@ -2383,7 +2398,7 @@ const HEADING_LINK_CONTENT: &str = concat!(
     r#"<span class="oss-copied-status" role="status"><span>Link copied</span></span>"#,
 );
 
-/// The link icon left of a heading on `/open-source`, shown while the heading is
+/// The link icon left of a heading on a `cards` page, shown while the heading is
 /// hovered or the icon has keyboard focus. A click copies the page's address with
 /// the heading's anchor (`https://…/open-source#mesa`), and for 2 s shows a check
 /// mark and says "Link copied" to screen readers; the page doesn't move. A browser
@@ -2455,88 +2470,102 @@ fn HeadingLink(id: String, label: String) -> impl IntoView {
     }
 }
 
-/// A headed list of cards, or nothing at all when `entries` is empty, so a file
-/// with only contributions shows no empty "Projects" heading. `ids` are the cards'
-/// heading ids, one per entry, from [`OpenSourceContent::card_ids`].
-///
-/// [`OpenSourceContent::card_ids`]: crate::open_source::OpenSourceContent::card_ids
+/// A headed list of cards.
 #[component]
-fn OssSection(
-    heading: &'static str,
-    id: &'static str,
-    entries: Vec<OpenSourceEntry>,
-    ids: Vec<String>,
-) -> impl IntoView {
-    (!entries.is_empty()).then(|| {
-        view! {
-            <section class="oss-section">
-                // Shrinks to the heading, so the link sits beside the centered text.
-                <div class="oss-section-head">
-                    <HeadingLink
-                        id=id.to_string()
-                        label=format!("Copy link to the {heading} section")
-                    />
-                    <h2 id=id>{heading}</h2>
-                </div>
-                <ul class="oss-cards">
-                    {entries
-                        .into_iter()
-                        .zip(ids)
-                        .map(|(entry, id)| view! { <OssCard entry=entry id=id /> })
-                        .collect_view()}
-                </ul>
-            </section>
-        }
-    })
+fn OssSection(section: Section) -> impl IntoView {
+    let id = section.id;
+    let heading = section.heading;
+    let link_label = format!("Copy link to the {} section", heading.trim());
+    view! {
+        <section class="oss-section">
+            // Shrinks to the heading, so the link sits beside the centered text.
+            <div class="oss-section-head">
+                <HeadingLink id=id.clone() label=link_label />
+                <h2 id=id>{heading}</h2>
+            </div>
+            <ul class="oss-cards">
+                {section
+                    .cards
+                    .into_iter()
+                    .map(|card| view! { <OssCard card=card /> })
+                    .collect_view()}
+            </ul>
+        </section>
+    }
 }
 
+/// The layout of a `cards` page.
 #[component]
-fn OpenSourcePage() -> impl IntoView {
-    let content = Resource::new(|| (), |()| async { get_open_source().await });
+fn CardsLayout(title: String, page: CardsPage) -> impl IntoView {
+    let intro = page.intro_text().map(str::to_string);
+    view! {
+        <div class="cards-page">
+            <h1>{title}</h1>
+            {intro.map(|text| view! { <p class="oss-intro">{text}</p> })}
+            {page
+                .sections
+                .into_iter()
+                .map(|section| {
+                    // An `AnyView`, so the list shares code the bundle already has: a list
+                    // of the section's own type takes more of the WASM budget.
+                    view! { <OssSection section=section /> }.into_any()
+                })
+                .collect_view()}
+        </div>
+    }
+}
+
+#[derive(Params, PartialEq, Clone)]
+struct TextPageParams {
+    page: String,
+}
+
+/// The page at `/<slug>` that the content directory has a file for, in the layout its
+/// type picks, or the not-found page.
+///
+/// Moving from one text page to another changes only the param, so the page is loaded
+/// here and waited for in a Transition, for the reasons given at `GalleryPage`.
+#[component]
+fn TextPageView() -> impl IntoView {
+    let params = use_params::<TextPageParams>();
+    let page = Resource::new(
+        move || params.get().ok().map(|p| p.page),
+        |slug| async move {
+            match slug {
+                Some(slug) => get_text_page(slug).await,
+                None => Ok(None),
+            }
+        },
+    );
+    let PageLoading(set_loading) = expect_context();
+    on_cleanup(move || set_loading.set(false));
 
     view! {
-        <Suspense fallback=|| {
+        <PageTransition set_pending=set_loading fallback=|| {
             view! {
-                <div class="open-source-page">
+                <div class="cards-page">
                     <p class="oss-loading">"Loading..."</p>
                 </div>
             }
         }>
             {move || {
-                match content.get() {
-                    Some(Ok(Some(page))) => {
-                        let intro = page.intro_text().map(str::to_string);
-                        // A #leptos link would find the stylesheet's <link> first.
-                        let (project_ids, contribution_ids) = page.card_ids(&[STYLESHEET_ID]);
-                        view! {
-                            <div class="open-source-page">
-                                <h1>"Open Source"</h1>
-                                {intro.map(|text| view! { <p class="oss-intro">{text}</p> })}
-                                <OssSection
-                                    heading="Projects"
-                                    id=PROJECTS_ID
-                                    entries=page.projects
-                                    ids=project_ids
-                                />
-                                <OssSection
-                                    heading="Contributions"
-                                    id=CONTRIBUTIONS_ID
-                                    entries=page.contributions
-                                    ids=contribution_ids
-                                />
-                            </div>
+                Some(
+                    match page.get()? {
+                        Ok(Some(page)) => {
+                            match page.body {
+                                PageBody::Cards(cards) => {
+                                    view! { <CardsLayout title=page.title page=cards /> }.into_any()
+                                }
+                            }
                         }
-                            .into_any()
-                    }
-                    // Still loading on the client: keep the Suspense fallback's shape
-                    // rather than flashing the not-found page before the data lands.
-                    None => ().into_any(),
-                    // A missing, malformed or empty file, or a failed request: the
-                    // site's not-found page, and on the server a 404.
-                    Some(_) => view! { <NotFound /> }.into_any(),
-                }
+                        // No page file, one that is malformed or has no cards, or a
+                        // failed request: the site's not-found page, and on the server
+                        // a 404.
+                        _ => view! { <NotFound /> }.into_any(),
+                    },
+                )
             }}
-        </Suspense>
+        </PageTransition>
     }
 }
 
@@ -2869,7 +2898,7 @@ mod ssr_tests {
     use tower::ServiceExt;
 
     /// One test's site: a temp dir that is the content dir (no `config.toml`, no
-    /// `opensource.toml`) and holds `images/` as the images root, with an empty
+    /// `pages/`) and holds `images/` as the images root, with an empty
     /// `images/home`. Sets `ABOUT_CONTENT_PATH`, `IMAGES_DIR` and `CONFIG_PATH` (to
     /// the absent `dir/config.toml`), removes `GALLERY_PATH`, and clears the
     /// process-wide caches on the way in and out.
@@ -2933,9 +2962,30 @@ mod ssr_tests {
             Self::new()
         }
 
-        fn write_open_source(&self, toml: &str) {
-            std::fs::write(self.dir.path().join("opensource.toml"), toml).unwrap();
+        /// `toml` as the page file for `/<slug>`.
+        fn write_page(&self, slug: &str, toml: &str) {
+            let pages = self.dir.path().join("pages");
+            std::fs::create_dir_all(&pages).unwrap();
+            std::fs::write(pages.join(format!("{slug}.toml")), toml).unwrap();
         }
+
+        /// An open source page with `cards`, in TOML, under a Projects heading.
+        fn write_open_source(&self, cards: &str) {
+            self.write_page(
+                "open-source",
+                &format!("title = \"Open Source\"\n{}", cards_page("Projects", cards)),
+            );
+        }
+    }
+
+    /// A page file without a title: `cards`, in TOML, under one heading.
+    fn cards_page(heading: &str, cards: &str) -> String {
+        format!("type = \"cards\"\n[[sections]]\nheading = \"{heading}\"\n{cards}")
+    }
+
+    /// The smallest card there is, called `name`.
+    fn card(name: &str) -> String {
+        format!("[[sections.cards]]\nname = \"{name}\"\nsummary = \"S\"\n")
     }
 
     impl Drop for Site {
@@ -3081,6 +3131,42 @@ mod ssr_tests {
         let (status, body) = get(path).await;
         assert_eq!(status, StatusCode::OK);
         assert!(body.contains(r#"href="/gallery/roll-%231""#), "{body}");
+    }
+
+    // A browser reads a `\` in an address as a `/`, so no address may hold one.
+    #[tokio::test]
+    #[serial]
+    async fn a_backslash_in_a_name_is_a_dash_in_its_address() {
+        let site = Site::with_home_photo();
+        let dir = site.dir.path().join(r"images/AC\DC");
+        std::fs::create_dir_all(&dir).unwrap();
+        // The page has the gap only if it finds this gallery's config by the slug.
+        std::fs::write(dir.join("gallery.toml"), "use_mosaic = false\ngap = 13\n").unwrap();
+        for name in ["a", r"b\c", "d"] {
+            image::RgbImage::new(4, 3)
+                .save(dir.join(format!("{name}.jpg")))
+                .unwrap();
+        }
+        let (gallery, photo) = ("/gallery/ac-dc", "/gallery/ac-dc/b-c");
+        let (before, after) = ("/gallery/ac-dc/a", "/gallery/ac-dc/d");
+        for (path, links, shown) in [
+            ("/", vec![gallery], r">AC\DC</a>"),
+            (gallery, vec![before, photo, after], "--grid-gap: 13px"),
+            (gallery, vec![], r"<h1>AC\DC</h1>"),
+            (photo, vec![gallery, before, after], r">b\c"),
+            (before, vec![gallery, photo], r">AC\DC</a>"),
+            (after, vec![gallery, photo], r">AC\DC</a>"),
+        ] {
+            let (status, body) = get(path).await;
+            assert_eq!(status, StatusCode::OK, "{path}");
+            for link in links {
+                assert!(
+                    body.contains(&format!(r#"href="{link}""#)),
+                    "{path}: {link}: {body}"
+                );
+            }
+            assert!(without_markers(&body).contains(shown), "{path}: {body}");
+        }
     }
 
     // The stylesheet sizes the photo's box from these before the file arrives
@@ -3329,11 +3415,213 @@ mod ssr_tests {
     #[serial]
     async fn open_source_with_a_file_answers_200() {
         let site = Site::new();
-        site.write_open_source("[[projects]]\nname = \"P\"\nsummary = \"S\"\n");
+        site.write_open_source(&card("P"));
         let (status, body) = get("/open-source").await;
         assert_eq!(status, StatusCode::OK);
-        assert!(body.contains("<h1>Open Source</h1>"), "{body}");
+        assert!(
+            without_markers(&body).contains("<h1>Open Source</h1>"),
+            "{body}"
+        );
         assert!(!body.contains("not-found-page"), "{body}");
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn a_page_file_is_served_at_its_name() {
+        let site = Site::new();
+        site.write_open_source(&card("P"));
+        site.write_page("talks", &cards_page("Talks", &card("A Talk")));
+        let (status, body) = get("/talks").await;
+        assert_eq!(status, StatusCode::OK);
+        let body = without_markers(&body);
+        assert!(body.contains("<h1>talks</h1>"), "{body}");
+        assert!(body.contains(r#"<h2 id="talks">Talks</h2>"#), "{body}");
+        assert!(body.contains(r#"<h3 id="a-talk">A Talk</h3>"#), "{body}");
+        assert!(!body.contains("not-found-page"), "{body}");
+    }
+
+    /// The address and text of each link in the nav, as the page's HTML has them.
+    fn nav_links(body: &str) -> Vec<(String, String)> {
+        let body = without_markers(body);
+        let start = body.find("<nav").expect("no <nav>");
+        let end = body.find("</nav>").expect("unclosed <nav>");
+        regex::Regex::new(r#"<li><a href="([^"]*)"[^>]*>([^<]*)</a></li>"#)
+            .unwrap()
+            .captures_iter(&body[start..end])
+            .map(|link| (link[1].to_string(), link[2].to_string()))
+            .collect()
+    }
+
+    fn pairs(links: &[(&str, &str)]) -> Vec<(String, String)> {
+        links
+            .iter()
+            .map(|(href, text)| ((*href).to_string(), (*text).to_string()))
+            .collect()
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn every_page_has_the_navs_links_in_order() {
+        let site = Site::with_home_photo();
+        site.write_open_source(&card("P"));
+        site.write_page("talks", &cards_page("Talks", &card("A Talk")));
+        site.write_page("broken", "not = [toml");
+        // The app has a page of its own there.
+        site.write_page("contact", &cards_page("Shadow", &card("P")));
+        let expected = pairs(&[
+            ("/gallery/nature", "nature"),
+            ("/open-source", "Open Source"),
+            ("/talks", "talks"),
+            ("/about", "About"),
+            ("/contact", "Contact"),
+        ]);
+        for (path, expected_status) in [
+            ("/", StatusCode::OK),
+            ("/gallery/nature", StatusCode::OK),
+            ("/gallery/nature/photo", StatusCode::OK),
+            ("/about", StatusCode::OK),
+            ("/contact", StatusCode::OK),
+            ("/talks", StatusCode::OK),
+            ("/nope", StatusCode::NOT_FOUND),
+            ("/gallery/nope", StatusCode::NOT_FOUND),
+            ("/nope/nope", StatusCode::NOT_FOUND),
+        ] {
+            let (status, body) = get(path).await;
+            assert_eq!(status, expected_status, "{path}");
+            assert_eq!(nav_links(&body), expected, "{path}: {body}");
+        }
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn the_nav_keeps_its_other_links_without_galleries() {
+        let expected = pairs(&[
+            ("/open-source", "Open Source"),
+            ("/about", "About"),
+            ("/contact", "Contact"),
+        ]);
+        let outage = Site::during_outage();
+        outage.write_open_source(&card("P"));
+        for (path, expected_status) in [
+            ("/", StatusCode::SERVICE_UNAVAILABLE),
+            ("/gallery/nature", StatusCode::SERVICE_UNAVAILABLE),
+            ("/about", StatusCode::OK),
+            ("/open-source", StatusCode::OK),
+            ("/nope", StatusCode::NOT_FOUND),
+        ] {
+            let (status, body) = get(path).await;
+            assert_eq!(status, expected_status, "{path}");
+            assert_eq!(nav_links(&body), expected, "{path}: {body}");
+        }
+        drop(outage);
+
+        // The share is there, and holds only the home page's photos.
+        let site = Site::new();
+        site.write_open_source(&card("P"));
+        site.add_photo("home");
+        let (status, body) = get("/").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(nav_links(&body), expected, "{body}");
+    }
+
+    // The browser reads the links from a string inside a `<script>`, so a name must
+    // neither end the script nor come out changed.
+    #[tokio::test]
+    #[serial]
+    async fn names_in_the_nav_survive_the_script_they_are_sent_in() {
+        // Not `/`, which a folder can't have in its name; a page's title can.
+        let gallery = r#"A&B <!--<script> 'c' "d" \e é #1? 5%"#;
+        let title = r#"</script><b>&amp; 'x' "y" \n #1? 5%"#;
+        let site = Site::new();
+        site.add_photo(gallery);
+        site.write_page(
+            "talks",
+            &format!("title = '''{title}'''\n{}", cards_page("H", &card("P"))),
+        );
+        let gallery_href = r#"/gallery/a&b-<!--<script>-'c'-"d"--e-é-%231%3F-5%25"#;
+
+        let (_, body) = get("/contact").await;
+        assert!(!body.contains("</script><b>"), "{body}");
+        // As the browser reads them: a script's string, then the JSON in it.
+        let sent: Vec<(String, String)> =
+            regex::Regex::new(r#"__RESOLVED_RESOURCES\[\d+\] = ("(?:[^"\\]|\\.)*");"#)
+                .unwrap()
+                .captures_iter(&body)
+                .filter_map(|script| leptos::serde_json::from_str::<String>(&script[1]).ok())
+                .find_map(|json| leptos::serde_json::from_str(&json).ok())
+                .expect("no links in the page's scripts");
+        assert_eq!(
+            sent,
+            pairs(&[
+                (gallery_href, &gallery.replace('-', " ")),
+                ("/talks", title)
+            ])
+        );
+        // The HTML says the same.
+        let shown = nav_links(&body);
+        let unescape = |html: &str| {
+            html.replace("&lt;", "<")
+                .replace("&gt;", ">")
+                .replace("&quot;", "\"")
+                .replace("&#x27;", "'")
+                .replace("&#39;", "'")
+                .replace("&amp;", "&")
+        };
+        let shown: Vec<_> = shown
+            .iter()
+            .map(|(href, text)| (unescape(href), unescape(text)))
+            .collect();
+        assert_eq!(shown[..2], sent[..], "{body}");
+    }
+
+    // The Menu button and the script in `shell` find the nav's list by its id, so a card
+    // of that name must not take it.
+    #[tokio::test]
+    #[serial]
+    async fn a_card_named_like_the_navs_list_gets_an_id_of_its_own() {
+        let site = Site::new();
+        site.write_open_source(&card("Nav Links"));
+        let (_, body) = get("/open-source").await;
+        assert_eq!(body.matches(r#"id="nav-links""#).count(), 1, "{body}");
+        assert!(body.contains(r#"<h3 id="nav-links-2""#), "{body}");
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn a_page_file_with_a_dash_at_either_end_is_no_page() {
+        let site = Site::new();
+        for slug in ["-", "-talks", "talks-"] {
+            site.write_page(slug, &cards_page("Talks", &card("A Talk")));
+            let (status, body) = get(&format!("/{slug}")).await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{slug}");
+            assert!(!body.contains(&format!(r#"href="/{slug}""#)), "{body}");
+        }
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn fixed_addresses_win_over_page_files() {
+        let site = Site::new();
+        for slug in ["about", "contact"] {
+            site.write_page(slug, &cards_page("Shadow", &card("P")));
+            let (status, body) = get(&format!("/{slug}")).await;
+            assert_eq!(status, StatusCode::OK, "{slug}");
+            assert!(body.contains(&format!(r#"class="{slug}-page""#)), "{body}");
+            assert!(!body.contains("Shadow"), "{body}");
+        }
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn about_has_no_open_source_link() {
+        let site = Site::new();
+        site.write_open_source(&card("P"));
+        let (status, body) = get("/about").await;
+        assert_eq!(status, StatusCode::OK);
+        // The nav is outside `<main>`, and may link there.
+        let start = body.find("<main").expect("no <main>");
+        let end = body.find("</main>").expect("unclosed <main>");
+        assert!(!body[start..end].contains("/open-source"), "{body}");
     }
 
     // The cards link to the owner's other sites, whose visit counts read the referrer
@@ -3343,9 +3631,9 @@ mod ssr_tests {
     async fn open_source_card_links_send_the_referrer() {
         let site = Site::new();
         site.write_open_source(
-            "[[projects]]\nname = \"P\"\nurl = \"https://example.com/p\"\n\
+            "[[sections.cards]]\nname = \"P\"\nurl = \"https://example.com/p\"\n\
              website = \"https://p.example/\"\nsummary = \"S\"\n\
-             [[projects.highlights]]\ntitle = \"H\"\nurl = \"https://example.com/p/1\"\n",
+             [[sections.cards.highlights]]\ntitle = \"H\"\nurl = \"https://example.com/p/1\"\n",
         );
         let (status, body) = get("/open-source").await;
         assert_eq!(status, StatusCode::OK);
@@ -3379,7 +3667,7 @@ mod ssr_tests {
             .unwrap();
         let _readme_dir = EnvVarGuard::set("README_ASSETS_DIR", &readme);
         site.write_open_source(
-            "[[projects]]\nname = \"P\"\nsummary = \"S\"\nimage = \"/readme/p/shot.webp\"\n",
+            "[[sections.cards]]\nname = \"P\"\nsummary = \"S\"\nimage = \"/readme/p/shot.webp\"\n",
         );
 
         let (status, body) = get("/open-source").await;
@@ -3396,7 +3684,7 @@ mod ssr_tests {
     async fn open_source_summaries_render_markdown() {
         let site = Site::new();
         site.write_open_source(
-            "[[projects]]\nname = \"P\"\n\
+            "[[sections.cards]]\nname = \"P\"\n\
              summary = \"See [P](https://p.example/)\\n\\n- one\\n- two\"\n",
         );
 
@@ -3417,10 +3705,11 @@ mod ssr_tests {
     #[serial]
     async fn open_source_headings_have_ids_and_links_to_them() {
         let site = Site::new();
-        site.write_open_source(
-            "[[projects]]\nname = \"Mesa\"\nsummary = \"S\"\n\
-             [[contributions]]\nname = \"Linux kernel: amdgpu\"\nsummary = \"S\"\n",
-        );
+        site.write_open_source(&format!(
+            "{}[[sections]]\nheading = \"Contributions\"\n{}",
+            card("Mesa"),
+            card("Linux kernel: amdgpu")
+        ));
 
         let (status, body) = get("/open-source").await;
         assert_eq!(status, StatusCode::OK);
@@ -3453,7 +3742,7 @@ mod ssr_tests {
     #[serial]
     async fn an_open_source_card_named_leptos_gets_an_id_of_its_own() {
         let site = Site::new();
-        site.write_open_source("[[projects]]\nname = \"Leptos\"\nsummary = \"S\"\n");
+        site.write_open_source(&card("Leptos"));
 
         let (status, body) = get("/open-source").await;
         assert_eq!(status, StatusCode::OK);
@@ -3553,7 +3842,7 @@ mod ssr_tests {
             "/",
             "/gallery/{name}",
             "/gallery/{gallery}/{photo}",
-            "/open-source",
+            "/{page}",
         ] {
             let route = routes
                 .iter()
@@ -3679,7 +3968,7 @@ mod ssr_tests {
     #[serial]
     async fn page_addresses_with_a_trailing_slash_redirect_to_the_page() {
         let site = Site::with_home_photo();
-        site.write_open_source("[[projects]]\nname = \"P\"\nsummary = \"S\"\n");
+        site.write_open_source(&card("P"));
         for (from, to) in [
             ("/gallery/home/", "/gallery/home"),
             ("/gallery/home/photo/", "/gallery/home/photo"),

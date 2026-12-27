@@ -1,5 +1,5 @@
 use crate::config::SiteConfig;
-use crate::open_source::OpenSourceContent;
+use crate::text_pages::TextPage;
 use crate::types::{AboutContent, AllPhotos, GalleryData, GalleryInfo, PhotoInfo};
 use leptos::prelude::*;
 use std::sync::Arc;
@@ -581,40 +581,34 @@ pub async fn get_about_content() -> Result<AboutContent, ServerFnError> {
     }
 }
 
-/// Server function to load the `/open-source` page's content. `None` when there is
-/// no page to show (see [`crate::open_source::load_open_source_from`]). Screenshots
-/// under `/readme/` come with their files' versions, and summaries as HTML rendered
-/// from their Markdown.
-#[server(GetOpenSource, "/api")]
-pub async fn get_open_source() -> Result<Option<OpenSourceContent>, ServerFnError> {
+/// Server function to load the text page at `/<slug>`. `None` when there is no page to
+/// show (see [`crate::text_pages::load_page_from`]). Screenshots under `/readme/` come
+/// with their files' versions, summaries as HTML rendered from their Markdown, and
+/// headings with their ids.
+#[server(GetTextPage, "/api")]
+pub async fn get_text_page(slug: String) -> Result<Option<TextPage>, ServerFnError> {
     #[cfg(feature = "ssr")]
     {
-        Ok(crate::open_source::load_open_source().map(|content| {
-            content
-                .with_readme_versions(&crate::paths::readme_assets_dir())
-                .with_summaries_as_html()
+        use crate::text_pages::PageBody;
+
+        Ok(crate::text_pages::load_page(&slug).map(|page| TextPage {
+            title: page.title,
+            body: match page.body {
+                PageBody::Cards(cards) => PageBody::Cards(
+                    cards
+                        .with_readme_versions(&crate::paths::readme_assets_dir())
+                        .with_summaries_as_html()
+                        // Elements outside the page's headings: a #leptos link would
+                        // find the stylesheet's <link> first.
+                        .with_heading_ids(&[crate::app::STYLESHEET_ID, crate::app::NAV_LINKS_ID]),
+                ),
+            },
         }))
     }
     #[cfg(not(feature = "ssr"))]
     {
+        let _ = slug;
         Ok(None)
-    }
-}
-
-/// Server function backing the About page's "Open source" link.
-///
-/// A bool rather than the full content so `/about` does not serialize every card
-/// into its hydration payload. Goes through the same loader as
-/// [`get_open_source`], so a file that would 404 the page also hides the link.
-#[server(HasOpenSource, "/api")]
-pub async fn has_open_source() -> Result<bool, ServerFnError> {
-    #[cfg(feature = "ssr")]
-    {
-        Ok(crate::open_source::load_open_source().is_some())
-    }
-    #[cfg(not(feature = "ssr"))]
-    {
-        Ok(false)
     }
 }
 

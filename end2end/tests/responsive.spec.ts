@@ -1,5 +1,5 @@
 import { test, expect } from "@playwright/test";
-import { visibleGrid, visiblePhotoLinks } from "./helpers";
+import { openMenu, visibleGrid, visiblePhotoLinks } from "./helpers";
 
 test.describe("Responsive Design", () => {
   const viewports = [
@@ -31,6 +31,9 @@ test.describe("Responsive Design", () => {
       await page.goto("/", { waitUntil: "networkidle" });
 
       // Try navigating to About
+      if (viewport.width < 960) {
+        await openMenu(page);
+      }
       await page.click('nav a[href="/about"]');
       await expect(page).toHaveURL("/about");
 
@@ -48,7 +51,8 @@ test.describe("Responsive Design", () => {
     const nav = page.locator("nav.navbar");
     await expect(nav).toBeVisible();
 
-    // Links should be clickable
+    // Links should be clickable, once the menu is open
+    await openMenu(page);
     const aboutLink = page.locator('nav a[href="/about"]');
     await expect(aboutLink).toBeVisible();
   });

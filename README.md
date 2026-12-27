@@ -21,9 +21,10 @@ a photo, copy the file into its folder; there's nothing to rebuild.
   viewer.
 - Originals stay full size on disk. The first time a photo is asked for at one of a
   few preset sizes, the server transcodes it to WebP and keeps the result on disk.
-- `/open-source` lists projects and upstream contributions from a hand-written
-  `opensource.toml`. The page stays hidden unless that file exists, parses and lists
-  at least one project or contribution.
+- Text pages come from TOML files in the content directory's `pages/` folder:
+  `pages/open-source.toml` is the page at `/open-source`, which lists projects and
+  upstream contributions as cards. A page stays hidden unless its file parses and lists
+  at least one card.
 
 ## How it's built
 
@@ -38,7 +39,7 @@ checks for RustSec advisories.
 
 ## Docs
 
-- [Content](docs/content.md): adding photos; the `config.toml`, `opensource.toml`,
+- [Content](docs/content.md): adding photos; the `config.toml`, text page,
   gallery and per-photo TOML files; and images for READMEs.
 - [Deployment](docs/deployment.md): production builds, Docker, environment variables,
   the image cache, and asset hashing behind a CDN.

@@ -26,7 +26,9 @@ public/images/*
 # Other content
 public/content/*
 !public/content/config.toml.example
-!public/content/opensource.toml.example
+!public/content/pages/
+public/content/pages/*
+!public/content/pages/open-source.toml.example
 
 # Images for READMEs, served at /readme/ (README_ASSETS_DIR)
 public/readme/

@@ -32,7 +32,7 @@ pub fn images_root() -> PathBuf {
     PathBuf::from(resolve_dir("IMAGES_DIR", &["public/images", "./images"]))
 }
 
-/// Folder of the `/readme` mount, which the open-source page also reads for its
+/// Folder of the `/readme` mount, which the text pages also read for their
 /// screenshots' versions.
 ///
 /// `README_ASSETS_DIR` when set, else `public/readme` when it exists, else `./readme`.

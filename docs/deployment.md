@@ -82,7 +82,7 @@ the next restart.
 | `IMAGES_DIR` | gallery images root | `public/images` (`/app/public/images` in Docker) |
 | `README_ASSETS_DIR` | images for READMEs, served at `/readme/` | `public/readme` (`/app/public/readme` in Docker) |
 | `GALLERY_PATH` | home-gallery directory; the homepage also reads its `gallery.toml` here | `<IMAGES_DIR>/home` |
-| `ABOUT_CONTENT_PATH` | content directory (about/profile/open source) | `public/content` |
+| `ABOUT_CONTENT_PATH` | content directory (about/profile/text pages) | `public/content` |
 | `CONFIG_PATH` | path to `config.toml` | `public/content/config.toml` |
 | `IMAGE_CACHE_DIR` | compressed-image cache dir | `public/cache` |
 | `IMAGE_PRESETS` | allowed `width,quality` pairs (`;`-separated) | `2400,90;4000,90` |
@@ -185,7 +185,7 @@ deployed WASM. That `wasm-bindgen` mismatch would otherwise break hydration afte
 deploy, and with hashed names there's no cache to purge either.
 
 Files under `/images` and `/content` are cached for a year too, and so are `/readme`
-files at the addresses the open-source page gives its screenshots. A bare `/readme`
+files at the addresses the text pages give their screenshots. A bare `/readme`
 address, as a README embeds it, stays `no-cache`. The site's addresses for these files
 end in `?v=` and the file's modification time, so a replaced file gets a new
 address. That only works while the CDN keeps the query string in its cache key, as

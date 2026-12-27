@@ -60,6 +60,12 @@ export async function visiblePhotoLinks(
   return grid.locator(".photo-hero-link");
 }
 
+/** Open the small-screen menu, which holds the nav's links below 960px. */
+export async function openMenu(page: Page): Promise<void> {
+  await page.getByRole("button", { name: "Menu" }).click();
+  await expect(page.locator(".nav-links")).toBeVisible();
+}
+
 /**
  * Hold every server-function response until the returned `release` is called.
  *

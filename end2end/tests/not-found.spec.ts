@@ -1,9 +1,9 @@
 import { test, expect, type Page } from "@playwright/test";
 import { PHOTO_DETAIL_URL, visibleGrid } from "./helpers";
 
-// Not-found cases the e2e fixtures can produce. The fourth, /open-source without a
-// usable opensource.toml, is covered by ssr_tests in src/app.rs: gen_fixtures always
-// writes that file.
+// Not-found cases the e2e fixtures can produce. The fourth, a text page whose file
+// isn't usable, is covered by ssr_tests in src/app.rs: gen_fixtures writes only good
+// ones.
 const MISSING = [
   { path: "/no-such-page", why: "unknown address" },
   { path: "/gallery/nope", why: "missing gallery" },
@@ -117,7 +117,7 @@ test.describe("Not found page", () => {
   });
 
   test("pages that exist still answer 200", async ({ request }) => {
-    for (const path of ["/", "/gallery/nature", "/gallery/home", "/gallery/home/laika", "/open-source", "/about"]) {
+    for (const path of ["/", "/gallery/nature", "/gallery/home", "/gallery/home/laika", "/open-source", "/talks", "/about"]) {
       expect((await request.get(path)).status(), path).toBe(200);
     }
   });

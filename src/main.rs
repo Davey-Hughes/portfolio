@@ -107,7 +107,7 @@ fn compression_layer()
 /// replaced under its old name gets a new address that no browser or CDN holds yet: a
 /// photo once the server's cached photo lists see the change, the favicon and the
 /// profile photo on the next render. An address without the version, such as an image
-/// path written into `opensource.toml`, still keeps the old file for up to a year.
+/// path written into a page file, still keeps the old file for up to a year.
 ///
 /// Everything else gets `no-store`: a 404, a redirect, a 405 or 416, the endpoint's 400
 /// for bad parameters, a 5xx. A missing file may appear later, when a photo is added or
@@ -237,8 +237,8 @@ where
 /// `Last-Modified` turns each revalidation into a 304 while nothing has changed.
 ///
 /// An address with a `v` in its query gets [`file_cache_control`], as `/images` does.
-/// The open-source page adds its files' versions to the screenshots it shows from here
-/// (`OpenSourceContent::with_readme_versions`), so a reload draws them from the cache
+/// A text page adds its files' versions to the screenshots it shows from here
+/// (`CardsPage::with_readme_versions`), so a reload draws them from the cache
 /// with the text, not a round trip after it.
 #[cfg(feature = "ssr")]
 fn readme_routes<S>(dir: &str) -> axum::Router<S>
@@ -973,7 +973,7 @@ mod tests {
                 .expect("the router is infallible")
         }
 
-        /// The open-source page gives its screenshots a versioned address, so a reload
+        /// A text page gives its screenshots a versioned address, so a reload
         /// draws them from the browser's cache along with the text.
         #[tokio::test]
         async fn a_versioned_readme_file_is_cached_for_a_year() {

@@ -15,6 +15,7 @@ test.describe("Trailing slash", () => {
       ["/gallery/nope/", "/gallery/nope"],
       ["/about/", "/about"],
       ["/open-source/?from=test", "/open-source?from=test"],
+      ["/talks/", "/talks"],
     ]) {
       const response = await request.get(from, { maxRedirects: 0 });
       expect(response.status(), from).toBe(308);
@@ -28,6 +29,16 @@ test.describe("Trailing slash", () => {
     await expect(page).toHaveURL("/gallery/home");
     await visibleGrid(page);
     await expect(page.locator("footer")).toBeVisible();
+  });
+
+  // The text pages' route takes any one segment, but only a page that exists is
+  // redirected. /os/ was never a page address: only /os is the short link.
+  test("an address of one segment that is no page is left alone", async ({ request }) => {
+    for (const path of ["/no-such-page/", "/os/", "/healthz/"]) {
+      const response = await request.get(path, { maxRedirects: 0 });
+      expect(response.status(), path).toBe(404);
+      expect(response.headers()["location"], path).toBeUndefined();
+    }
   });
 
   // /pkg is served by the Leptos fallback, the other two by file mounts. /readme's

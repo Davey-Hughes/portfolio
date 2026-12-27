@@ -202,9 +202,18 @@ fn canonical(path: &Path) -> PathBuf {
     })
 }
 
-/// The slug a gallery directory's name gives, as `/gallery/<slug>` has it.
+/// The slug a gallery directory's name gives, as `/gallery/<slug>` has it. A browser
+/// reads a `\` in an address as a `/`, so a slug has none.
 fn gallery_slug(dir_name: &str) -> String {
-    dir_name.to_lowercase().replace(' ', "-")
+    dir_name.to_lowercase().replace([' ', '\\'], "-")
+}
+
+/// The slug a photo's file name gives, for the last part of its page's address.
+/// `ext` is the file's extension. As in `gallery_slug`, a `\` becomes a dash.
+fn photo_slug(file_name: &str, ext: &str) -> String {
+    trim_extension(&strip_leading_number_and_dash(file_name), ext)
+        .to_lowercase()
+        .replace([' ', '_', '\\'], "-")
 }
 
 /// Every gallery directory under `images_root`: each subdirectory but `categories`.
@@ -303,10 +312,7 @@ fn find_images_recursive_with_gallery(
             .file_name()
             .map_or_default(|f| f.to_string_lossy().to_string());
 
-        // Create slug from filename (without extension), stripping leading numbers
-        let slug = trim_extension(&strip_leading_number_and_dash(&filename_str), primary_ext)
-            .to_lowercase()
-            .replace([' ', '_'], "-");
+        let slug = photo_slug(&filename_str, primary_ext);
 
         // Strip leading numbers and dashes, then convert to title
         let derived_title =
@@ -1213,7 +1219,7 @@ pub fn load_all_gallery_photos() -> Vec<PhotoInfo> {
 }
 
 /// Directory holding the deployer's content files: `about.html`/`about.txt`, the
-/// profile image, and `opensource.toml`.
+/// profile image, and the text pages in `pages/`.
 ///
 /// `ABOUT_CONTENT_PATH` when set, else `public/content` when it exists, else
 /// `./content` (the Docker image's layout).
@@ -2103,16 +2109,26 @@ mod tests {
 
     #[test]
     fn test_slug_generation_from_filename() {
-        // Test slug generation logic
-        let filename = "Test Photo.jpg";
-        let ext = "jpg";
+        for (name, slug) in [
+            ("Test Photo.jpg", "test-photo"),
+            ("3 - my_photo.jpg", "my-photo"),
+            (r"1 - B\C.jpg", "b-c"),
+            ("Q&A, it's #1? 5%.jpg", "q&a,-it's-#1?-5%"),
+        ] {
+            assert_eq!(photo_slug(name, "jpg"), slug, "{name}");
+        }
+    }
 
-        let slug = filename
-            .trim_end_matches(&format!(".{ext}"))
-            .to_lowercase()
-            .replace(['/', '\\', ' '], "-");
-
-        assert_eq!(slug, "test-photo");
+    #[test]
+    fn test_slug_generation_from_directory_name() {
+        for (name, slug) in [
+            ("Night Sky", "night-sky"),
+            ("film_35mm", "film_35mm"),
+            (r"AC\DC", "ac-dc"),
+            ("Q&A, it's #1? 5%", "q&a,-it's-#1?-5%"),
+        ] {
+            assert_eq!(gallery_slug(name), slug, "{name}");
+        }
     }
 
     #[test]
