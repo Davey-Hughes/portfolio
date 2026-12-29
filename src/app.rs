@@ -7,6 +7,8 @@ use crate::server::{
 use crate::text_pages::{Card, CardsPage, PageBody, Section};
 use crate::types::{AllPhotos, PhotoInfo, ViewerImage};
 use leptos::prelude::*;
+use leptos::serde_json;
+use leptos::server::codee::{Decoder, Encoder, string::JsonSerdeCodec};
 use leptos::wasm_bindgen::JsCast;
 use leptos::web_sys;
 use leptos_meta::{HashedStylesheet, MetaTags, Title, provide_meta_context};
@@ -16,6 +18,7 @@ use leptos_router::{
     hooks::{use_location, use_params},
     params::Params,
 };
+use serde::{Serialize, de::DeserializeOwned};
 
 /// The `id` of the stylesheet's `<link>` in every page's `<head>`, which no heading
 /// on a text page may have too: `get_text_page` hands it to
@@ -83,14 +86,51 @@ pub fn shell(options: LeptosOptions) -> impl IntoView {
     }
 }
 
+/// Keeps Leptos's JSON strings while sharing Serde's slice decoder with server
+/// function responses in the hydration bundle.
+struct SliceJsonCodec;
+
+impl<T: Serialize> Encoder<T> for SliceJsonCodec {
+    type Error = serde_json::Error;
+    type Encoded = String;
+
+    fn encode(value: &T) -> Result<Self::Encoded, Self::Error> {
+        JsonSerdeCodec::encode(value)
+    }
+}
+
+impl<T: DeserializeOwned> Decoder<T> for SliceJsonCodec {
+    type Error = serde_json::Error;
+    type Encoded = str;
+
+    fn decode(value: &str) -> Result<T, Self::Error> {
+        serde_json::from_slice(value.as_bytes())
+    }
+}
+
+type JsonResource<T> = Resource<T, SliceJsonCodec>;
+
+#[track_caller]
+fn json_resource<T, S, Fut>(
+    source: impl Fn() -> S + Send + Sync + 'static,
+    fetcher: impl Fn(S) -> Fut + Send + Sync + 'static,
+) -> JsonResource<T>
+where
+    T: Serialize + DeserializeOwned + Send + Sync + 'static,
+    S: PartialEq + Clone + Send + Sync + 'static,
+    Fut: Future<Output = T> + Send + 'static,
+{
+    Resource::new_with_options(source, fetcher, false)
+}
+
 /// The site config, fetched once per visit and shared through context.
 ///
 /// A component with its own resource fetches the config again every time it is
 /// built, and shows its placeholder until that fetch comes back.
 #[derive(Clone, Copy)]
-struct SiteConfigResource(Resource<Result<SiteConfig, ServerFnError>>);
+struct SiteConfigResource(JsonResource<Result<SiteConfig, ServerFnError>>);
 
-fn site_config() -> Resource<Result<SiteConfig, ServerFnError>> {
+fn site_config() -> JsonResource<Result<SiteConfig, ServerFnError>> {
     expect_context::<SiteConfigResource>().0
 }
 
@@ -138,7 +178,7 @@ fn PageTitle() -> impl IntoView {
 #[must_use]
 pub fn App() -> impl IntoView {
     provide_meta_context();
-    provide_context(SiteConfigResource(Resource::new(
+    provide_context(SiteConfigResource(json_resource(
         || (),
         |()| async { get_site_config().await },
     )));
@@ -441,55 +481,69 @@ fn orientation_class_from_dimensions(width: Option<u32>, height: Option<u32>) ->
     }
 }
 
-// Helper component for mosaic photo grid item
 #[component]
-fn MosaicPhotoGridItem(
+fn PhotoGridItem(
     photo: PhotoInfo,
-    cell: crate::types::MosaicCell,
-    #[prop(optional)] index: Option<usize>,
+    index: usize,
+    cell: Option<crate::types::MosaicCell>,
 ) -> impl IntoView {
     let href = photo_href(&photo);
-    let photo_url = photo.url.clone();
-    let photo_srcset = photo.srcset.clone();
-    let photo_title = photo.title.clone();
-    let focal_point = photo.focal_point.clone();
-
-    let grid_style = format!(
-        "grid-row: {} / {}; grid-column: {} / {};",
-        cell.row_start, cell.row_end, cell.col_start, cell.col_end
-    );
-
-    // Build image style with focal point if available
-    let img_style = focal_point
-        .as_ref()
-        .map_or_default(|fp| format!("object-position: {};", fp.to_css_position()));
-
-    // First 3 images get high priority
-    let is_priority = index.is_none_or(|idx| idx < 3);
-
+    let (class, grid_style, img_style, loading, fetchpriority) = if let Some(cell) = cell {
+        let grid_style = format!(
+            "grid-row: {} / {}; grid-column: {} / {};",
+            cell.row_start, cell.row_end, cell.col_start, cell.col_end
+        );
+        let img_style = photo
+            .focal_point
+            .as_ref()
+            .map_or_default(|point| format!("object-position: {};", point.to_css_position()));
+        let (loading, priority) = if index < 3 {
+            ("eager", "high")
+        } else {
+            ("lazy", "auto")
+        };
+        (
+            "photo-hero-link mosaic-cell".to_string(),
+            Some(grid_style),
+            Some(img_style),
+            loading,
+            Some(priority),
+        )
+    } else {
+        // Vary the size of near-square photos to fill gaps in the grid.
+        let orientation = match orientation_class_from_dimensions(photo.width, photo.height) {
+            "square" if index.is_multiple_of(4) => "square-xlarge",
+            "square" if !index.is_multiple_of(2) => "square-large",
+            "portrait-square" if index.is_multiple_of(2) => "portrait-square-large",
+            base => base,
+        };
+        (
+            format!("photo-hero-link {orientation}"),
+            None,
+            None,
+            "lazy",
+            None,
+        )
+    };
     view! {
-        <a
-            href=href
-            class="photo-hero-link mosaic-cell"
-            style=grid_style
-        >
+        <a href=href class=class style=grid_style>
             <div class="photo-hero-section">
                 <div class="photo-hero-image">
                     <img
-                        src=photo_url
-                        srcset=photo_srcset
+                        src=photo.url
+                        srcset=photo.srcset
                         sizes="(max-width: 767px) 100vw, (max-width: 1199px) 50vw, 33vw"
-                        alt=photo_title.clone()
+                        alt=photo.title.clone()
                         style=img_style
                         width=photo.width.unwrap_or(1200)
                         height=photo.height.unwrap_or(800)
-                        loading=move || if is_priority { "eager" } else { "lazy" }
-                        fetchpriority=move || if is_priority { "high" } else { "auto" }
+                        loading=loading
+                        fetchpriority=fetchpriority
                         decoding="async"
                     />
                 </div>
                 <div class="photo-hero-caption">
-                    <h2>{photo_title}</h2>
+                    <h2>{photo.title}</h2>
                 </div>
             </div>
         </a>
@@ -520,78 +574,12 @@ fn MobilePhotoItem(photo: PhotoInfo) -> impl IntoView {
     }
 }
 
-// Helper component for photo grid item
-#[component]
-fn PhotoGridItem(photo: PhotoInfo, #[prop(optional)] index: Option<usize>) -> impl IntoView {
-    let href = photo_href(&photo);
-    let photo_url = photo.url.clone();
-    let photo_srcset = photo.srcset.clone();
-    let photo_title = photo.title.clone();
-    let base_orientation = orientation_class_from_dimensions(photo.width, photo.height);
-
-    // For square photos, vary the size based on index to create visual interest
-    // Using a more aggressive pattern to fill gaps better
-    let orientation_class = if let Some(idx) = index {
-        match base_orientation {
-            "square" => {
-                // More aggressive sizing:
-                // - Every 4th becomes xlarge (25%)
-                // - Every 2nd (not xlarge) becomes large (37.5%)
-                // - Remaining stay small (37.5%)
-                if idx % 4 == 0 {
-                    "square-xlarge"
-                } else if idx % 2 == 1 {
-                    "square-large"
-                } else {
-                    base_orientation
-                }
-            }
-            "portrait-square" => {
-                // Every other portrait-square becomes large (50%)
-                if idx % 2 == 0 {
-                    "portrait-square-large"
-                } else {
-                    base_orientation
-                }
-            }
-            _ => base_orientation,
-        }
-    } else {
-        base_orientation
-    };
-
-    view! {
-        <a
-            href=href
-            class=format!("photo-hero-link {}", orientation_class)
-        >
-            <div class="photo-hero-section">
-                <div class="photo-hero-image">
-                    <img
-                        src=photo_url
-                        srcset=photo_srcset
-                        sizes="(max-width: 767px) 100vw, (max-width: 1199px) 50vw, 33vw"
-                        alt=photo_title.clone()
-                        width=photo.width.unwrap_or(1200)
-                        height=photo.height.unwrap_or(800)
-                        loading="lazy"
-                        decoding="async"
-                    />
-                </div>
-                <div class="photo-hero-caption">
-                    <h2>{photo_title}</h2>
-                </div>
-            </div>
-        </a>
-    }
-}
-
 // Helper component for photo grid display
 #[component]
 fn PhotoGrid(
     photos: Vec<PhotoInfo>,
-    #[prop(optional)] config: Option<crate::types::GalleryConfig>,
-    #[prop(optional)] mosaic_layout: Option<crate::types::MosaicLayout>,
+    config: Option<crate::types::GalleryConfig>,
+    mosaic_layout: Option<crate::types::MosaicLayout>,
 ) -> impl IntoView {
     if photos.is_empty() {
         view! {
@@ -627,7 +615,7 @@ fn PhotoGrid(
                         .zip(photos.into_iter())
                         .enumerate()
                         .map(|(idx, (cell, photo))| {
-                            view! { <MosaicPhotoGridItem photo=photo cell=cell index=idx /> }
+                            view! { <PhotoGridItem photo=photo index=idx cell=Some(cell) /> }
                         })
                         .collect_view()}
                 </div>
@@ -662,7 +650,7 @@ fn PhotoGrid(
                     {photos
                         .into_iter()
                         .enumerate()
-                        .map(|(idx, photo)| view! { <PhotoGridItem photo=photo index=idx /> })
+                        .map(|(idx, photo)| view! { <PhotoGridItem photo=photo index=idx cell=None /> })
                         .collect_view()}
                 </div>
             }
@@ -705,30 +693,11 @@ fn HeroSection() -> impl IntoView {
     }
 }
 
-// Helper component to render PhotoGrid with optional config and layout
-#[component]
-fn PhotoGridRenderer(
-    photos: Vec<PhotoInfo>,
-    config: Option<crate::types::GalleryConfig>,
-    mosaic_layout: Option<crate::types::MosaicLayout>,
-) -> impl IntoView {
-    match (config, mosaic_layout) {
-        (Some(cfg), Some(mosaic)) => {
-            view! { <PhotoGrid photos=photos config=cfg mosaic_layout=mosaic /> }.into_any()
-        }
-        (None, Some(mosaic)) => {
-            view! { <PhotoGrid photos=photos mosaic_layout=mosaic /> }.into_any()
-        }
-        (Some(cfg), None) => view! { <PhotoGrid photos=photos config=cfg /> }.into_any(),
-        (None, None) => view! { <PhotoGrid photos=photos /> }.into_any(),
-    }
-}
-
 // Helper component for photo grid loading
 #[component]
 fn PhotoGridLoader() -> impl IntoView {
-    let gallery_data = Resource::new(|| (), |()| async { get_home_gallery_data().await });
-    let home_config = Resource::new(|| (), |()| async { get_home_gallery_config().await });
+    let gallery_data = json_resource(|| (), |()| async { get_home_gallery_data().await });
+    let home_config = json_resource(|| (), |()| async { get_home_gallery_config().await });
 
     view! {
         <Suspense fallback=|| {
@@ -745,7 +714,7 @@ fn PhotoGridLoader() -> impl IntoView {
                 };
                 let data = std::sync::Arc::unwrap_or_clone(data);
                 view! {
-                    <PhotoGridRenderer
+                    <PhotoGrid
                         photos=data.photos
                         config=gallery_config
                         mosaic_layout=data.mosaic_layout
@@ -831,7 +800,7 @@ where
 #[component]
 fn GalleryPage() -> impl IntoView {
     let params = use_params::<GalleryParams>();
-    let gallery = Resource::new(
+    let gallery = json_resource(
         move || params.get().ok().map(|p| p.name),
         |name| async move {
             let data = match name.clone() {
@@ -841,7 +810,7 @@ fn GalleryPage() -> impl IntoView {
             (name, data)
         },
     );
-    let galleries = Resource::new(|| (), |()| async { get_galleries().await });
+    let galleries = json_resource(|| (), |()| async { get_galleries().await });
     // The Transition reports while it waits, which marks `<main>` busy. A page that
     // goes away mid-load never reports the end, so clear it on the way out.
     let PageLoading(set_loading) = expect_context();
@@ -886,7 +855,7 @@ fn GalleryPage() -> impl IntoView {
                     Ok(data) if !data.photos.is_empty() => {
                         let data = std::sync::Arc::unwrap_or_clone(data);
                         view! {
-                            <PhotoGridRenderer
+                            <PhotoGrid
                                 photos=data.photos
                                 config=gallery_config
                                 mosaic_layout=data.mosaic_layout
@@ -1003,24 +972,18 @@ fn ExifField(heading: &'static str, value: String) -> impl IntoView {
 // Helper component for camera info
 #[component]
 fn CameraInfo(camera_make: Option<String>, camera_model: Option<String>) -> impl IntoView {
-    if camera_make.is_none() && camera_model.is_none() {
-        return view! { <div></div> }.into_any();
-    }
-
-    let make_cleaned = camera_make.map(|s| to_title_case_if_uppercase(&strip_quotes(&s)));
-    let model_cleaned = camera_model.map(|s| to_title_case_if_uppercase(&strip_quotes(&s)));
+    let clean = |value: String| to_title_case_if_uppercase(&strip_quotes(&value));
+    let camera = match (camera_make.map(clean), camera_model.map(clean)) {
+        (Some(make), Some(model)) => format!("{make}, {model}"),
+        (Some(make), None) => make,
+        (None, Some(model)) => model,
+        (None, None) => return view! { <div></div> }.into_any(),
+    };
 
     view! {
         <div class="exif-section">
             <h3 class="exif-heading">"Camera"</h3>
-            {match (make_cleaned, model_cleaned) {
-                (Some(make), Some(model)) => {
-                    view! { <p class="exif-value">{format!("{make}, {model}")}</p> }.into_any()
-                }
-                (None, Some(model)) => view! { <p class="exif-value">{model}</p> }.into_any(),
-                (Some(make), None) => view! { <p class="exif-value">{make}</p> }.into_any(),
-                (None, None) => view! { <div></div> }.into_any(),
-            }}
+            <p class="exif-value">{camera}</p>
         </div>
     }
     .into_any()
@@ -1034,6 +997,10 @@ fn PhotoSettings(
     shutter_speed: Option<String>,
     iso: Option<String>,
 ) -> impl IntoView {
+    fn setting(value: String) -> impl IntoView {
+        view! { <span class="exif-setting">{value}</span> }
+    }
+
     if focal_length.is_none() && aperture.is_none() && shutter_speed.is_none() && iso.is_none() {
         return view! { <div></div> }.into_any();
     }
@@ -1047,10 +1014,10 @@ fn PhotoSettings(
         <div class="exif-section">
             <h3 class="exif-heading">"Settings"</h3>
             <div class="exif-settings">
-                {focal_cleaned.map(|fl| view! { <span class="exif-setting">{fl}</span> })}
-                {aperture_formatted.map(|ap| view! { <span class="exif-setting">{ap}</span> })}
-                {shutter_cleaned.map(|ss| view! { <span class="exif-setting">{ss}</span> })}
-                {iso_cleaned.map(|iso_val| view! { <span class="exif-setting">{iso_val}</span> })}
+                {focal_cleaned.map(setting)}
+                {aperture_formatted.map(setting)}
+                {shutter_cleaned.map(setting)}
+                {iso_cleaned.map(setting)}
             </div>
         </div>
     }
@@ -1129,7 +1096,7 @@ fn NotFound() -> impl IntoView {
         response.set_status(axum::http::StatusCode::NOT_FOUND);
     }
     let location = use_location();
-    let photo = Resource::new(|| (), |()| async { random_home_photo().await });
+    let photo = json_resource(|| (), |()| async { random_home_photo().await });
 
     view! {
         <div class="not-found-page">
@@ -1821,7 +1788,7 @@ fn FullscreenViewer(
 #[component]
 fn PhotoDetailPage() -> impl IntoView {
     let params = use_params::<PhotoParams>();
-    let photos = Resource::new(|| (), |()| async { get_all_gallery_photos().await });
+    let photos = json_resource(|| (), |()| async { get_all_gallery_photos().await });
     let state = ZoomPanState::new();
     let is_details_expanded = RwSignal::new(false);
     let PhotosShown(_, photos_shown) = expect_context();
@@ -2063,7 +2030,7 @@ fn PhotoDetailPage() -> impl IntoView {
 // Helper component for about content display
 #[component]
 fn AboutContent() -> impl IntoView {
-    let about_content = Resource::new(|| (), |()| async { get_about_content().await });
+    let about_content = json_resource(|| (), |()| async { get_about_content().await });
 
     view! {
         <Suspense fallback=|| {
@@ -2528,7 +2495,7 @@ struct TextPageParams {
 #[component]
 fn TextPageView() -> impl IntoView {
     let params = use_params::<TextPageParams>();
-    let page = Resource::new(
+    let page = json_resource(
         move || params.get().ok().map(|p| p.page),
         |slug| async move {
             match slug {
@@ -2785,6 +2752,34 @@ mod tests {
     use super::*;
 
     #[test]
+    fn resource_json_is_compatible_with_the_stock_codec() {
+        let value = vec!["Café 📷".to_string(), "a\"b\\c\n</script>".to_string()];
+        let stock = JsonSerdeCodec::encode(&value).unwrap();
+        let encoded = SliceJsonCodec::encode(&value).unwrap();
+        assert_eq!(encoded, stock);
+        let stock_decoded: Vec<String> = JsonSerdeCodec::decode(&encoded).unwrap();
+        let decoded: Vec<String> = SliceJsonCodec::decode(&stock).unwrap();
+        assert_eq!(stock_decoded, value);
+        assert_eq!(decoded, value);
+
+        let escaped = r#"["Caf\u00e9 \ud83d\udcf7","a\"b\\c\n<\/script>"]"#;
+        let decoded: Vec<String> = SliceJsonCodec::decode(escaped).unwrap();
+        assert_eq!(decoded, value);
+    }
+
+    #[test]
+    fn resource_json_preserves_decode_errors() {
+        for invalid in [r#"["\q"]"#, r#"["unfinished"#, "[1]", r#"["ok"] true"#] {
+            let stock: Result<Vec<String>, _> = JsonSerdeCodec::decode(invalid);
+            let result: Result<Vec<String>, _> = SliceJsonCodec::decode(invalid);
+            assert_eq!(
+                result.unwrap_err().to_string(),
+                stock.unwrap_err().to_string()
+            );
+        }
+    }
+
+    #[test]
     fn srcset_url_escapes_what_srcset_would_split_on() {
         assert_eq!(srcset_url("/readme/x/card.webp"), "/readme/x/card.webp");
         assert_eq!(
@@ -2880,9 +2875,10 @@ mod not_found_tests {
 /// Whole pages rendered through the app's routes, the way the server serves them.
 #[cfg(all(test, feature = "ssr"))]
 mod ssr_tests {
-    use super::{App, shell};
+    use super::{App, CameraInfo, PhotoGrid, PhotoSettings, shell};
     use crate::test_support::EnvVarGuard;
     use crate::trailing_slash::{self, PageRoutes};
+    use crate::types::{FocalPoint, MosaicCell, MosaicLayout, PhotoInfo};
     use axum::{
         body::Body,
         http::{
@@ -2891,7 +2887,10 @@ mod ssr_tests {
         },
         response::Response,
     };
-    use leptos::prelude::LeptosOptions;
+    use leptos::{
+        prelude::{LeptosOptions, Owner, RenderHtml},
+        view,
+    };
     use leptos_axum::{LeptosRoutes, generate_route_list};
     use leptos_router::SsrMode;
     use serial_test::serial;
@@ -3005,6 +3004,165 @@ mod ssr_tests {
             .unwrap()
             .replace_all(html, "")
             .into_owned()
+    }
+
+    fn grid_photo(index: u32) -> PhotoInfo {
+        PhotoInfo {
+            url: format!("/images/{index}.jpg"),
+            original_url: String::new(),
+            detail_url: String::new(),
+            srcset: format!("/images/{index}-small.jpg 300w"),
+            sources: Vec::new(),
+            original_sources: Vec::new(),
+            title: format!("Photo {index}"),
+            filename: format!("{index}.jpg"),
+            slug: index.to_string(),
+            gallery_name: "home".into(),
+            subfolder: None,
+            width: Some(600),
+            height: Some(600),
+            date_taken: None,
+            camera_make: None,
+            camera_model: None,
+            lens_model: None,
+            focal_length: None,
+            aperture: None,
+            shutter_speed: None,
+            iso: None,
+            film_stock: None,
+            copyright: None,
+            focal_point: Some(FocalPoint::TopRight),
+        }
+    }
+
+    #[test]
+    fn mosaic_without_config_keeps_default_gap_and_desktop_priorities() {
+        let layout = MosaicLayout {
+            cells: (1..=4)
+                .map(|col_start| MosaicCell {
+                    row_start: 1,
+                    row_end: 2,
+                    col_start,
+                    col_end: col_start + 1,
+                })
+                .collect(),
+            grid_rows: 1,
+            grid_cols: 4,
+            container_height: 600.0,
+        };
+        let photos = (1..=4).map(grid_photo).collect::<Vec<_>>();
+        let html = Owner::new().with(|| {
+            view! { <PhotoGrid photos=photos config=None mosaic_layout=Some(layout) /> }.to_html()
+        });
+        let (desktop, mobile) = html.split_once(r#"class="photo-grid-mobile""#).unwrap();
+        assert!(desktop.contains("height: 600px; gap: 8px;"), "{desktop}");
+        assert!(
+            desktop.contains("grid-row: 1 / 2; grid-column: 1 / 2;"),
+            "{desktop}"
+        );
+
+        let images: Vec<_> = desktop.split("<img").skip(1).collect();
+        assert_eq!(images.len(), 4, "{desktop}");
+        assert!(images[0].contains(r#"loading="eager""#), "{}", images[0]);
+        assert!(
+            images[0].contains(r#"fetchpriority="high""#),
+            "{}",
+            images[0]
+        );
+        assert!(
+            images[0].contains("object-position: 80% 20%;"),
+            "{}",
+            images[0]
+        );
+        assert!(images[3].contains(r#"loading="lazy""#), "{}", images[3]);
+        assert!(
+            images[3].contains(r#"fetchpriority="auto""#),
+            "{}",
+            images[3]
+        );
+        assert_eq!(mobile.matches(r#"loading="lazy""#).count(), 4, "{mobile}");
+        assert!(
+            !mobile.contains("object-position") && !mobile.contains("fetchpriority"),
+            "{mobile}"
+        );
+    }
+
+    #[test]
+    fn traditional_grid_without_config_keeps_orientation_and_lazy_loading() {
+        let html = Owner::new().with(|| {
+            view! { <PhotoGrid photos=vec![grid_photo(1)] config=None mosaic_layout=None /> }
+                .to_html()
+        });
+        for expected in [
+            r#"class="photo-grid-home""#,
+            r#"class="photo-hero-link portrait-square-large""#,
+            r#"href="/gallery/home/1""#,
+            r#"loading="lazy""#,
+            r#"alt="Photo 1""#,
+        ] {
+            assert!(html.contains(expected), "{expected}: {html}");
+        }
+        assert!(
+            !html.contains("object-position")
+                && !html.contains("fetchpriority")
+                && !html.contains("grid-row:"),
+            "{html}"
+        );
+    }
+
+    #[test]
+    fn camera_info_formats_make_and_model_with_missing_fields() {
+        for (make, model, expected) in [
+            (Some("\"NIKON\""), Some("\"Z 6\""), "Nikon, Z 6"),
+            (Some("\"NIKON\""), None, "Nikon"),
+            (None, Some("\"Z 6\""), "Z 6"),
+        ] {
+            let html = Owner::new().with(|| {
+                view! { <CameraInfo camera_make=make.map(str::to_owned) camera_model=model.map(str::to_owned) /> }
+                    .to_html()
+            });
+            assert!(
+                without_markers(&html)
+                    .contains(&format!(r#"<p class="exif-value">{expected}</p>"#)),
+                "{html}"
+            );
+        }
+    }
+
+    #[test]
+    fn photo_settings_preserve_order_across_missing_fields() {
+        let html = Owner::new().with(|| {
+            view! {
+                <PhotoSettings
+                    focal_length=Some("\"50 mm\"".into())
+                    aperture=Some("\"f/2.8\"".into())
+                    shutter_speed=None
+                    iso=Some("\"ISO 100\"".into())
+                />
+            }
+            .to_html()
+        });
+        assert!(
+            without_markers(&html).contains(concat!(
+                r#"<span class="exif-setting">50 mm</span>"#,
+                r#"<span class="exif-setting">ƒ/2.8</span>"#,
+                r#"<span class="exif-setting">ISO 100</span>"#,
+            )),
+            "{html}"
+        );
+    }
+
+    #[test]
+    fn missing_exif_metadata_renders_empty_placeholders() {
+        let (camera, settings) = Owner::new().with(|| {
+            (
+                view! { <CameraInfo camera_make=None camera_model=None /> }.to_html(),
+                view! { <PhotoSettings focal_length=None aperture=None shutter_speed=None iso=None /> }
+                    .to_html(),
+            )
+        });
+        assert_eq!(without_markers(&camera), "<div></div>");
+        assert_eq!(without_markers(&settings), "<div></div>");
     }
 
     /// The app's Leptos routes, fallback and trailing-slash redirect, wired the way
